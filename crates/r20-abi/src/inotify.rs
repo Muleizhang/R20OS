@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use r20_core::addr::VirtAddr;
 use r20_core::errno::{Errno, SysResult};
 use r20_core::services::KernelServices;
-use r20_core::sync::{LockRank, PollEvents, SpinLock};
+use r20_core::sync::{LockRank, PollEvents, SpinLock, WaitQueue};
 use r20_core::vfs_iface::{FileMode, FileOps, KStat, OpenFlags};
 
 use crate::process::{current_process, next_anon_ino, normalize_path};
@@ -290,6 +290,7 @@ impl InotifyState {
 pub struct InotifyFile {
     ino: u64,
     state: SpinLock<InotifyState>,
+    waitq: WaitQueue,
     nonblock: AtomicBool,
 }
 
@@ -312,6 +313,7 @@ impl InotifyFile {
                 },
                 LockRank::File,
             ),
+            waitq: WaitQueue::new(),
             nonblock: AtomicBool::new((flags & IN_NONBLOCK) != 0),
         });
         {
@@ -393,6 +395,8 @@ impl InotifyFile {
             cookie: 0,
             name: String::new(),
         });
+        drop(st);
+        self.waitq.wake_all();
         Ok(())
     }
 
@@ -470,6 +474,7 @@ impl InotifyFile {
             }
         }
 
+        let mut pushed_any = !to_push.is_empty();
         for ev in to_push {
             st.push_event(ev);
         }
@@ -483,7 +488,12 @@ impl InotifyFile {
                     cookie: 0,
                     name: String::new(),
                 });
+                pushed_any = true;
             }
+        }
+        drop(st);
+        if pushed_any {
+            self.waitq.wake_all();
         }
     }
 }
@@ -557,6 +567,11 @@ impl FileOps for InotifyFile {
         } else {
             PollEvents::EMPTY
         }
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.waitq.subscribe(wq);
+        true
     }
 
     fn stat(&self) -> SysResult<KStat> {

@@ -291,6 +291,113 @@ pub fn dispatch_syscall_frame(frame: &mut dyn TrapFrame) {
     dispatch_for_arch(arch, frame);
 }
 
+#[inline]
+const fn syscall_perf_bucket(id: SyscallId) -> r20_core::perf::SyscallBucket {
+    use r20_core::perf::SyscallBucket;
+    match id {
+        SyscallId::Read
+        | SyscallId::Write
+        | SyscallId::Pread64
+        | SyscallId::Pwrite64
+        | SyscallId::Readv
+        | SyscallId::Writev
+        | SyscallId::Preadv
+        | SyscallId::Pwritev
+        | SyscallId::Preadv2
+        | SyscallId::Pwritev2
+        | SyscallId::Sendfile
+        | SyscallId::CopyFileRange
+        | SyscallId::Splice
+        | SyscallId::Tee => SyscallBucket::ReadWrite,
+        SyscallId::Futex => SyscallBucket::Futex,
+        SyscallId::Poll
+        | SyscallId::Ppoll
+        | SyscallId::Select
+        | SyscallId::Pselect6
+        | SyscallId::EpollWait
+        | SyscallId::EpollPwait
+        | SyscallId::EpollPwait2
+        | SyscallId::EpollCtl
+        | SyscallId::EpollCreate1 => SyscallBucket::EpollPoll,
+        SyscallId::Ioctl => SyscallBucket::Ioctl,
+        SyscallId::Mmap
+        | SyscallId::Munmap
+        | SyscallId::Mprotect
+        | SyscallId::Mremap
+        | SyscallId::Madvise
+        | SyscallId::Brk
+        | SyscallId::Msync
+        | SyscallId::Mlock
+        | SyscallId::Munlock
+        | SyscallId::MemfdCreate => SyscallBucket::MmOps,
+        SyscallId::Socket
+        | SyscallId::Socketpair
+        | SyscallId::Bind
+        | SyscallId::Listen
+        | SyscallId::Accept
+        | SyscallId::Accept4
+        | SyscallId::Connect
+        | SyscallId::Getsockname
+        | SyscallId::Getpeername
+        | SyscallId::Sendto
+        | SyscallId::Recvfrom
+        | SyscallId::Sendmsg
+        | SyscallId::Recvmsg
+        | SyscallId::Sendmmsg
+        | SyscallId::Recvmmsg
+        | SyscallId::Shutdown
+        | SyscallId::Setsockopt
+        | SyscallId::Getsockopt => SyscallBucket::NetIo,
+        SyscallId::Clone
+        | SyscallId::Clone3
+        | SyscallId::Fork
+        | SyscallId::Vfork
+        | SyscallId::Execve
+        | SyscallId::Execveat
+        | SyscallId::Exit
+        | SyscallId::ExitGroup
+        | SyscallId::Wait4
+        | SyscallId::Waitid => SyscallBucket::ProcClone,
+        SyscallId::Openat
+        | SyscallId::Openat2
+        | SyscallId::Close
+        | SyscallId::CloseRange
+        | SyscallId::Lseek
+        | SyscallId::Fstat
+        | SyscallId::Newfstatat
+        | SyscallId::Statx
+        | SyscallId::Faccessat
+        | SyscallId::Faccessat2
+        | SyscallId::Getdents64
+        | SyscallId::Readlinkat
+        | SyscallId::Fcntl
+        | SyscallId::Fsync
+        | SyscallId::Fdatasync
+        | SyscallId::Sync => SyscallBucket::FsMeta,
+        SyscallId::ClockGettime
+        | SyscallId::ClockGetres
+        | SyscallId::ClockNanosleep
+        | SyscallId::ClockSettime
+        | SyscallId::Nanosleep
+        | SyscallId::Gettimeofday
+        | SyscallId::Time => SyscallBucket::ClockTime,
+        SyscallId::Pipe2
+        | SyscallId::Eventfd2
+        | SyscallId::TimerfdCreate
+        | SyscallId::TimerfdSettime
+        | SyscallId::TimerfdGettime
+        | SyscallId::Signalfd4
+        | SyscallId::RtSigaction
+        | SyscallId::RtSigprocmask
+        | SyscallId::RtSigreturn
+        | SyscallId::Kill
+        | SyscallId::Tkill
+        | SyscallId::Tgkill => SyscallBucket::IpcPipeSig,
+        SyscallId::SchedYield => SyscallBucket::SchedYield,
+        _ => SyscallBucket::Other,
+    }
+}
+
 /// Dispatch a syscall trap frame using an explicit [`ArchKind`] ABI table (supports
 /// cross-architecture unit testing on host).
 pub fn dispatch_for_arch(arch: ArchKind, frame: &mut dyn TrapFrame) {
@@ -305,6 +412,7 @@ pub fn dispatch_for_arch(arch: ArchKind, frame: &mut dyn TrapFrame) {
         }
     };
 
+    let t0 = r20_core::perf::ticks_now();
     // Special syscalls that mutate `frame` directly (execve, rt_sigreturn, arch_prctl, clone/fork).
     let res: SysResult<usize> = match id {
         // --- File / VFS ---
@@ -771,5 +879,7 @@ pub fn dispatch_for_arch(arch: ArchKind, frame: &mut dyn TrapFrame) {
         }
     };
 
+    let dt = r20_core::perf::ticks_now().wrapping_sub(t0);
+    r20_core::perf::record_syscall(syscall_perf_bucket(id), dt);
     frame.set_ret(to_isize(res) as usize);
 }

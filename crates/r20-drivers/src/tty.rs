@@ -772,6 +772,14 @@ impl CharDevice for SerialConsoleTty {
         FileOps::poll(self, events)
     }
 
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        FileOps::subscribe_poll(self, wq)
+    }
+
+    fn hw_poll_flags(&self) -> u8 {
+        r20_core::vfs_iface::POLL_HW_DRIVER
+    }
+
     fn dev_rdev(&self) -> u64 {
         makedev(5, 1)
     }
@@ -819,6 +827,15 @@ impl FileOps for SerialConsoleTty {
             ev |= PollEvents::POLLIN | PollEvents::POLLRDNORM;
         }
         ev
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.read_waitq.subscribe(wq);
+        true
+    }
+
+    fn hw_poll_flags(&self) -> u8 {
+        r20_core::vfs_iface::POLL_HW_DRIVER
     }
 
     fn stat(&self) -> SysResult<KStat> {
@@ -1247,6 +1264,12 @@ impl FileOps for PtyMaster {
         ev
     }
 
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.pair.master_waitq.subscribe(wq);
+        self.pair.master_write_waitq.subscribe(wq);
+        true
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         Ok(KStat {
             st_mode: FileMode::chr(0o666).bits(),
@@ -1411,6 +1434,12 @@ impl FileOps for PtySlave {
             ev |= PollEvents::POLLHUP;
         }
         ev
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.pair.slave_waitq.subscribe(wq);
+        self.pair.slave_write_waitq.subscribe(wq);
+        true
     }
 
     fn stat(&self) -> SysResult<KStat> {

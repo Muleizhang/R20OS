@@ -169,6 +169,12 @@ impl FileOps for PtyMasterFile {
         rev & (events | PollEvents::POLLERR | PollEvents::POLLHUP)
     }
 
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.pair.master_wq.subscribe(wq);
+        self.pair.slave_wq.subscribe(wq);
+        true
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         Ok(char_stat(100 + self.pair.id as u64, makedev(5, 2)))
     }
@@ -244,6 +250,11 @@ impl FileOps for PtySlaveFile {
             rev |= PollEvents::POLLHUP;
         }
         rev & (events | PollEvents::POLLERR | PollEvents::POLLHUP)
+    }
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.pair.slave_wq.subscribe(wq);
+        self.pair.master_wq.subscribe(wq);
+        true
     }
 
     fn stat(&self) -> SysResult<KStat> {
@@ -786,6 +797,10 @@ impl FileOps for SimpleCharFile {
         events & (PollEvents::POLLIN | PollEvents::POLLOUT)
     }
 
+    fn subscribe_poll(&self, _wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        true
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         Ok(char_stat(self.ino, self.rdev))
     }
@@ -888,6 +903,10 @@ impl FileOps for HalConsoleFile {
 
     fn poll(&self, events: PollEvents) -> PollEvents {
         events & (PollEvents::POLLIN | PollEvents::POLLOUT)
+    }
+
+    fn subscribe_poll(&self, _wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        true
     }
 
     fn stat(&self) -> SysResult<KStat> {
@@ -1576,6 +1595,15 @@ impl FileOps for CharDeviceFile {
     }
     fn poll(&self, events: PollEvents) -> PollEvents {
         self.dev.poll(events)
+    }
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.dev.subscribe_poll(wq)
+    }
+    fn hw_poll_flags(&self) -> u8 {
+        self.dev.hw_poll_flags()
+    }
+    fn next_poll_deadline_ns(&self) -> Option<u64> {
+        self.dev.next_poll_deadline_ns()
     }
     fn mmap_frame(&self, page_offset: u64) -> SysResult<FrameRef> {
         self.dev.mmap_frame(page_offset)

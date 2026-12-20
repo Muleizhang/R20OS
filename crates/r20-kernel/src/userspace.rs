@@ -1117,7 +1117,11 @@ extern "C" fn cpu_idle_trampoline() -> ! {
                 KernelServices::service_deferred_polls();
                 continue;
             }
+            let t0 = r20_core::perf::ticks_now();
             hal.halt();
+            r20_core::perf::PERF
+                .idle_hlt_ticks
+                .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
         } else {
             core::hint::spin_loop();
         }
@@ -1209,6 +1213,9 @@ fn context_switch_hook(prev_tid: TaskId, next_tid: TaskId) {
     if prev_tid == next_tid {
         return;
     }
+    r20_core::perf::PERF
+        .ctx_switches
+        .fetch_add(1, Ordering::Relaxed);
 
     let irq_flags = irq_save_disable();
     let cpu = current_cpu_id() % MAX_CPUS;
@@ -1722,7 +1729,11 @@ pub fn secondary_cpu_idle_loop(cpu_id: usize) -> ! {
                 KernelServices::service_deferred_polls();
                 continue;
             }
+            let t0 = r20_core::perf::ticks_now();
             hal.halt();
+            r20_core::perf::PERF
+                .idle_hlt_ticks
+                .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
         } else {
             core::hint::spin_loop();
         }

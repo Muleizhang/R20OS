@@ -378,6 +378,11 @@ impl InodeOps for ProcRootInode {
                 ino: 9,
                 kind: ProcFileKind::Version,
             })),
+            "r20_perf" => Ok(Arc::new(ProcDynamicInode {
+                fs: Arc::clone(&self.fs),
+                ino: 16,
+                kind: ProcFileKind::R20Perf,
+            })),
             "net" => Ok(Arc::new(ProcNetDirInode {
                 fs: Arc::clone(&self.fs),
             })),
@@ -430,6 +435,7 @@ impl InodeOps for ProcRootInode {
             Dirent { ino: 7, file_type: DT_REG, name: String::from("stat") },
             Dirent { ino: 8, file_type: DT_REG, name: String::from("filesystems") },
             Dirent { ino: 9, file_type: DT_REG, name: String::from("version") },
+            Dirent { ino: 16, file_type: DT_REG, name: String::from("r20_perf") },
         ];
         if let Some(mut pids) = KernelServices::list_proc_pids() {
             pids.retain(|&p| p > 0);
@@ -953,6 +959,7 @@ enum ProcFileKind {
     Stat,
     Filesystems,
     Version,
+    R20Perf,
     NetDev,
     NetRoute,
     NetTcp,
@@ -981,6 +988,7 @@ impl ProcDynamicInode {
             ProcFileKind::Stat => self.fs.gen_stat().into_bytes(),
             ProcFileKind::Filesystems => self.fs.gen_filesystems().into_bytes(),
             ProcFileKind::Version => self.fs.gen_version().into_bytes(),
+            ProcFileKind::R20Perf => r20_core::perf::format_proc_r20_perf().into_bytes(),
             ProcFileKind::NetDev => self.fs.gen_net_dev().into_bytes(),
             ProcFileKind::NetRoute => self.fs.gen_net_route().into_bytes(),
             ProcFileKind::NetTcp => self.fs.gen_net_tcp().into_bytes(),

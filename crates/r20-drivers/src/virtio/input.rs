@@ -261,16 +261,26 @@ impl VirtioInput {
 
     /// Drain up to `budget` completed events from the VirtIO `eventq` into the attached `EvdevDevice`.
     pub fn poll_events(&self, budget: usize) -> usize {
+        let t0 = r20_core::perf::ticks_now();
+        r20_core::perf::PERF
+            .input_poll_calls
+            .fetch_add(1, Ordering::Relaxed);
         let mut raw_events = Vec::new();
         let processed = {
             let mut eq = self.eventq.lock();
             if !eq.vq.has_used() {
+                r20_core::perf::PERF
+                    .input_poll_ticks
+                    .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
                 return 0;
             }
             eq.poll_batch(self.transport.as_ref(), budget, &mut raw_events)
         };
 
         if !raw_events.is_empty() {
+            r20_core::perf::PERF
+                .input_events
+                .fetch_add(raw_events.len() as u64, Ordering::Relaxed);
             let (tv_sec, tv_usec) = current_timeval_for_clock(self.evdev.clock_id());
             for raw in raw_events {
                 self.evdev.push_event(InputEvent {
@@ -283,6 +293,9 @@ impl VirtioInput {
             }
             r20_core::services::KernelServices::notify_io_event();
         }
+        r20_core::perf::PERF
+            .input_poll_ticks
+            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
         processed
     }
 }

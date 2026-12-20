@@ -19,7 +19,9 @@ use r20_core::sched_iface::{CloneFlags, Pid, SignalSet, Tid};
 use r20_core::services::{KernelServices, ProcInfo};
 use r20_core::sync::{CachePadded, LockRank, PollEvents, SpinLock, WaitQueue, WaitToken};
 use r20_core::time::{ClockId, Timespec, NSEC_PER_SEC};
-use r20_core::vfs_iface::{FileMode, FileOps, KStat, OpenFlags, SeekFrom};
+use r20_core::vfs_iface::{
+    FileMode, FileOps, KStat, OpenFlags, SeekFrom, POLL_HW_DRIVER, POLL_HW_NET,
+};
 
 use crate::types::{
     CapUserData, EpollEvent, ITimerSpec, LinuxFlock, RLimit, SigAltStack, EFD_NONBLOCK,
@@ -33,13 +35,26 @@ use crate::types::{
 };
 
 /// Drive one pass of network RX/TX + timer progress and driver polling.
-/// Called once per `epoll_wait`/`poll`/`select` sleep iteration rather than per watched FD.
 #[inline]
 pub fn drive_io_poll_once() {
     if let Some(net) = KernelServices::net() {
         net.poll_network();
     }
     KernelServices::poll_drivers();
+}
+
+/// Selectively drive ONLY the hardware poll engines requested by watched FDs
+/// (`POLL_HW_NET` for inet sockets, `POLL_HW_DRIVER` for evdev/serial).
+#[inline]
+pub fn drive_io_poll_flags(hw_flags: u8) {
+    if (hw_flags & POLL_HW_NET) != 0 {
+        if let Some(net) = KernelServices::net() {
+            net.poll_network();
+        }
+    }
+    if (hw_flags & POLL_HW_DRIVER) != 0 {
+        KernelServices::poll_drivers();
+    }
 }
 
 /// Monotonic fallback counter when HAL ticks are unavailable (e.g. unit tests without mock HAL).
@@ -144,6 +159,15 @@ impl FileOps for SocketFdAdapter {
     }
     fn poll_event_gen(&self) -> u64 {
         self.inner.poll_event_gen()
+    }
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.inner.subscribe_poll(wq)
+    }
+    fn hw_poll_flags(&self) -> u8 {
+        self.inner.hw_poll_flags()
+    }
+    fn next_poll_deadline_ns(&self) -> Option<u64> {
+        self.inner.next_poll_deadline_ns()
     }
     fn stat(&self) -> SysResult<KStat> {
         self.inner.stat()
@@ -661,6 +685,11 @@ impl FileOps for AbiPipeRead {
         self.read_wq.current_seq().wrapping_add(1)
     }
 
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.read_wq.subscribe(wq);
+        true
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         Ok(KStat {
             st_dev: 2,
@@ -747,6 +776,11 @@ impl FileOps for AbiPipeWrite {
             out |= PollEvents::POLLOUT;
         }
         out
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.write_wq.subscribe(wq);
+        true
     }
 
     fn stat(&self) -> SysResult<KStat> {
@@ -902,6 +936,11 @@ impl FileOps for AbiEventFd {
         self.event_gen.load(Ordering::Acquire)
     }
 
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.waitq.subscribe(wq);
+        true
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         Ok(KStat {
             st_dev: 3,
@@ -941,6 +980,7 @@ pub struct AbiTimerFd {
     ino: u64,
     clock: ClockId,
     state: SpinLock<TimerFdState>,
+    waitq: WaitQueue,
     event_gen: AtomicU64,
     flags: AtomicU32,
 }
@@ -963,6 +1003,7 @@ impl AbiTimerFd {
                 },
                 LockRank::File,
             ),
+            waitq: WaitQueue::new(),
             event_gen: AtomicU64::new(1),
             flags: AtomicU32::new(open_flags.bits()),
         })
@@ -1009,6 +1050,8 @@ impl AbiTimerFd {
         } else {
             st.next_expire_ns = now.saturating_add(val_ns);
         }
+        drop(st);
+        self.waitq.wake_all();
         Ok(old)
     }
 
@@ -1083,6 +1126,33 @@ impl FileOps for AbiTimerFd {
         self.event_gen.load(Ordering::Acquire)
     }
 
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.waitq.subscribe(wq);
+        true
+    }
+
+    fn next_poll_deadline_ns(&self) -> Option<u64> {
+        let st = self.state.lock();
+        if st.expirations > 0 {
+            return Some(monotonic_now_ns());
+        }
+        if st.next_expire_ns == 0 {
+            return None;
+        }
+        let target = st.next_expire_ns;
+        drop(st);
+        match self.clock {
+            ClockId::Monotonic
+            | ClockId::MonotonicCoarse
+            | ClockId::MonotonicRaw
+            | ClockId::Boottime => Some(target),
+            _ => {
+                let rem = target.saturating_sub(self.now_ns());
+                Some(monotonic_now_ns().saturating_add(rem))
+            }
+        }
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         Ok(KStat {
             st_dev: 3,
@@ -1142,6 +1212,8 @@ struct EpollInterest {
     edge_seq: u64,
     /// Armed state for `EPOLLONESHOT` (disarmed once delivered until `EPOLL_CTL_MOD`).
     armed: bool,
+    /// True if `file.subscribe_poll(&self.wake_wq)` succeeded (native targeted wakeups).
+    subscribed: bool,
 }
 
 #[inline]
@@ -1161,6 +1233,7 @@ fn readable_bytes_hint(file: &Arc<dyn FileOps>) -> usize {
 pub struct AbiEpoll {
     ino: u64,
     interests: SpinLock<BTreeMap<i32, EpollInterest>>,
+    wake_wq: Arc<WaitQueue>,
 }
 
 impl AbiEpoll {
@@ -1168,21 +1241,24 @@ impl AbiEpoll {
         Arc::new(Self {
             ino: next_anon_ino(),
             interests: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
+            wake_wq: Arc::new(WaitQueue::new()),
         })
     }
 
     pub fn ctl(&self, op: i32, fd: i32, file: Option<Arc<dyn FileOps>>, ev: Option<EpollEvent>) -> SysResult<()> {
-        let mut map = self.interests.lock();
         match op {
             EPOLL_CTL_ADD => {
-                if map.contains_key(&fd) {
-                    return Err(Errno::EEXIST);
-                }
                 let file = file.ok_or(Errno::EBADF)?;
                 let ev = ev.ok_or(Errno::EFAULT)?;
                 let mask = PollEvents::from_bits_truncate(ev.events)
                     | PollEvents::POLLERR
                     | PollEvents::POLLHUP;
+                // Subscribe outside `self.interests` lock to preserve strict LockRank!
+                let subscribed = file.subscribe_poll(&self.wake_wq);
+                let mut map = self.interests.lock();
+                if map.contains_key(&fd) {
+                    return Err(Errno::EEXIST);
+                }
                 map.insert(
                     fd,
                     EpollInterest {
@@ -1195,15 +1271,19 @@ impl AbiEpoll {
                         last_event_gen: 0,
                         edge_seq: 0,
                         armed: true,
+                        subscribed,
                     },
                 );
                 Ok(())
             }
             EPOLL_CTL_MOD => {
-                let entry = map.get_mut(&fd).ok_or(Errno::ENOENT)?;
                 let ev = ev.ok_or(Errno::EFAULT)?;
+                let sub_new = file.as_ref().map(|f| f.subscribe_poll(&self.wake_wq));
+                let mut map = self.interests.lock();
+                let entry = map.get_mut(&fd).ok_or(Errno::ENOENT)?;
                 if let Some(f) = file {
                     entry.file = f;
+                    entry.subscribed = sub_new.unwrap_or(false);
                 }
                 entry.events = PollEvents::from_bits_truncate(ev.events)
                     | PollEvents::POLLERR
@@ -1216,11 +1296,60 @@ impl AbiEpoll {
                 Ok(())
             }
             EPOLL_CTL_DEL => {
+                let mut map = self.interests.lock();
                 map.remove(&fd).ok_or(Errno::ENOENT)?;
                 Ok(())
             }
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    /// Collect `(hw_poll_flags, all_subscribed, min_timer_deadline_ns)` across armed interests
+    /// without holding `self.interests` across child `FileOps` calls.
+    fn poll_wait_meta(&self) -> (u8, bool, Option<u64>) {
+        let mut fast_files: [Option<(Arc<dyn FileOps>, bool)>; 8] =
+            [None, None, None, None, None, None, None, None];
+        let mut fast_len = 0usize;
+        let mut heap_files: Vec<(Arc<dyn FileOps>, bool)> = Vec::new();
+        {
+            let map = self.interests.lock();
+            if map.len() <= 8 {
+                for entry in map.values() {
+                    if entry.armed {
+                        fast_files[fast_len] = Some((Arc::clone(&entry.file), entry.subscribed));
+                        fast_len += 1;
+                    }
+                }
+            } else {
+                heap_files.extend(
+                    map.values()
+                        .filter(|e| e.armed)
+                        .map(|e| (Arc::clone(&e.file), e.subscribed)),
+                );
+            }
+        }
+        let mut hw_flags = 0u8;
+        let mut all_subscribed = true;
+        let mut min_deadline: Option<u64> = None;
+        let mut visit = |(f, sub): &(Arc<dyn FileOps>, bool)| {
+            if !*sub {
+                all_subscribed = false;
+            }
+            hw_flags |= f.hw_poll_flags();
+            if let Some(d) = f.next_poll_deadline_ns() {
+                min_deadline = Some(min_deadline.map_or(d, |cur| cur.min(d)));
+            }
+        };
+        if heap_files.is_empty() {
+            for item in fast_files.iter().take(fast_len).flatten() {
+                visit(item);
+            }
+        } else {
+            for item in &heap_files {
+                visit(item);
+            }
+        }
+        (hw_flags, all_subscribed, min_deadline)
     }
 
     /// Scan all registered FDs into `out`, returning count written.
@@ -1453,6 +1582,16 @@ impl FileOps for AbiEpoll {
             PollEvents::EMPTY
         }
     }
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.wake_wq.subscribe(wq);
+        true
+    }
+    fn hw_poll_flags(&self) -> u8 {
+        self.poll_wait_meta().0
+    }
+    fn next_poll_deadline_ns(&self) -> Option<u64> {
+        self.poll_wait_meta().2
+    }
     fn stat(&self) -> SysResult<KStat> {
         Ok(KStat {
             st_dev: 3,
@@ -1492,26 +1631,40 @@ impl FileOps for AbiEpoll {
             monotonic_now_ns().saturating_add((timeout_ms as u64).saturating_mul(1_000_000))
         };
         loop {
+            r20_core::perf::PERF
+                .epoll_loops
+                .fetch_add(1, Ordering::Relaxed);
             let n = self.poll_into(out);
             if n > 0 {
                 return Ok(n);
             }
-            drive_io_poll_once();
-            let n = self.poll_into(out);
-            if n > 0 {
-                return Ok(n);
+            let (hw_flags, all_subscribed, timer_deadline) = self.poll_wait_meta();
+            if hw_flags != 0 {
+                drive_io_poll_flags(hw_flags);
+                let n = self.poll_into(out);
+                if n > 0 {
+                    return Ok(n);
+                }
             }
-            if timeout_ms == 0 || monotonic_now_ns() >= deadline {
+            r20_core::perf::PERF
+                .epoll_empty_loops
+                .fetch_add(1, Ordering::Relaxed);
+            let now = monotonic_now_ns();
+            if timeout_ms == 0 || now >= deadline {
                 return Ok(0);
             }
             let Some(sched) = KernelServices::sched() else {
                 return Ok(0);
             };
-            let wq = KernelServices::io_event_waitq();
+            let wq: &WaitQueue = if all_subscribed {
+                &self.wake_wq
+            } else {
+                KernelServices::io_event_waitq()
+            };
             let task_id = sched.current_task_id();
             let task_wake_seq = sched.current_wake_seq();
             let q_token = wq.prepare_wait(task_id);
-            // Re-probe after queueing on `IO_EVENT_WAITQ` to close any lost-wakeup window.
+            // Re-probe after queueing on `wq` to close any lost-wakeup window.
             let n2 = self.poll_into(out);
             if n2 > 0 {
                 wq.finish_wait(q_token);
@@ -1521,7 +1674,22 @@ impl FileOps for AbiEpoll {
                 wq.finish_wait(q_token);
                 continue;
             }
-            let rem = deadline.saturating_sub(monotonic_now_ns()).min(2_000_000);
+            let eff_deadline = match timer_deadline {
+                Some(td) => deadline.min(td),
+                None => deadline,
+            };
+            let max_quantum = if hw_flags != 0 || !all_subscribed {
+                2_000_000
+            } else {
+                500_000_000
+            };
+            let rem = eff_deadline
+                .saturating_sub(monotonic_now_ns())
+                .min(max_quantum);
+            if rem == 0 {
+                wq.finish_wait(q_token);
+                continue;
+            }
             let park_token = WaitToken {
                 task_id,
                 wait_seq: if task_wake_seq != 0 {

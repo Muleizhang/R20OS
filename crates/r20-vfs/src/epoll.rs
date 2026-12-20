@@ -564,6 +564,16 @@ impl FileOps for EventFd {
         rev & (events | PollEvents::POLLERR | PollEvents::POLLHUP)
     }
 
+    fn poll_event_gen(&self) -> u64 {
+        self.read_wq.current_seq().wrapping_add(1)
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.read_wq.subscribe(wq);
+        self.write_wq.subscribe(wq);
+        true
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         Ok(anon_stat(self.ino))
     }
@@ -621,6 +631,7 @@ pub struct TimerFd {
     clockid: ClockId,
     flags: AtomicU32,
     inner: SpinLock<TimerFdInner>,
+    waitq: WaitQueue,
 }
 
 impl TimerFd {
@@ -647,6 +658,7 @@ impl TimerFd {
                 },
                 LockRank::File,
             ),
+            waitq: WaitQueue::new(),
         }))
     }
 
@@ -675,6 +687,8 @@ impl TimerFd {
             inner.next_expiry_ns = now.saturating_add(val_ns);
         }
         inner.edge_seq = inner.edge_seq.wrapping_add(1);
+        drop(inner);
+        self.waitq.wake_all();
         Ok(old)
     }
 
@@ -749,6 +763,27 @@ impl FileOps for TimerFd {
             events & PollEvents::POLLIN
         } else {
             PollEvents::EMPTY
+        }
+    }
+
+    fn poll_event_gen(&self) -> u64 {
+        self.edge_seq().0.wrapping_add(1)
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.waitq.subscribe(wq);
+        true
+    }
+
+    fn next_poll_deadline_ns(&self) -> Option<u64> {
+        let inner = self.inner.lock();
+        if inner.pending_expirations > 0 {
+            return Some(monotonic_now_ns());
+        }
+        if inner.next_expiry_ns == 0 {
+            None
+        } else {
+            Some(inner.next_expiry_ns)
         }
     }
 

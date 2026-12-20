@@ -155,6 +155,9 @@ static OPEN_CTTY_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// Global event-driven wait queue woken whenever pollable I/O objects (sockets, pipes, PTYs,
 /// evdev, DRM flip events, eventfd, signalfd, inotify) transition to a ready state.
 static IO_EVENT_WAITQ: WaitQueue = WaitQueue::new();
+/// Dedicated wait queue for `signalfd` readiness wakeups (rare signal events, decoupled from
+/// high-frequency IPC/socket traffic).
+static SIGNAL_EVENT_WAITQ: WaitQueue = WaitQueue::new();
 static PROC_INSPECT_HOOK: AtomicUsize = AtomicUsize::new(0);
 static PROC_LIST_PIDS_HOOK: AtomicUsize = AtomicUsize::new(0);
 static PROC_GET_FD_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -719,10 +722,34 @@ impl KernelServices {
     }
 
     /// Wake tasks parked in `epoll_wait` / `poll` / `select` after any pollable object becomes ready.
-    /// Zero-allocation and IRQ-safe (fast no-op when no waiters are queued).
+    /// Zero-allocation and IRQ-safe (fast no-op when no legacy fallback waiters are queued).
     #[inline]
     pub fn notify_io_event() {
-        IO_EVENT_WAITQ.wake_all();
+        if !IO_EVENT_WAITQ.has_waiters() {
+            return;
+        }
+        let woken = IO_EVENT_WAITQ.wake_all();
+        crate::perf::PERF
+            .io_wake_calls
+            .fetch_add(1, Ordering::Relaxed);
+        if woken > 0 {
+            crate::perf::PERF
+                .io_wake_tasks
+                .fetch_add(woken as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Dedicated wait queue woken whenever a POSIX signal is posted to any task/process
+    /// (subscribed by `SignalfdFile` so `signalfd` watchers wake instantly with zero IPC noise).
+    #[inline]
+    pub fn signal_event_waitq() -> &'static WaitQueue {
+        &SIGNAL_EVENT_WAITQ
+    }
+
+    /// Notify `signalfd` watchers that a signal has been queued (IRQ-safe, lock-free when empty).
+    #[inline]
+    pub fn notify_signal_event() {
+        let _ = SIGNAL_EVENT_WAITQ.wake_all();
     }
 
     /// Register live `procfs` process inspector callbacks (installed by `r20-abi`).

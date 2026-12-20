@@ -16,7 +16,7 @@ use r20_core::net_iface::{
     Ipv4Addr, Ipv6Addr, NetOps, SockType, SocketAddr, NETLINK_KOBJECT_UEVENT,
 };
 use r20_core::services::KernelServices;
-use r20_core::sync::{IrqSpinLock, LockRank, PollEvents};
+use r20_core::sync::{IrqSpinLock, LockRank, PollEvents, WaitQueue};
 
 use crate::eth::InterfaceConfig;
 use crate::socket::{NetStack, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SHUT_RD, SHUT_RDWR, SHUT_WR};
@@ -997,6 +997,10 @@ impl NetlinkSocket {
     #[inline]
     pub fn poll_event_gen(&self) -> u64 {
         self.rx_wait.current_seq()
+    }
+
+    pub fn subscribe_poll(&self, wq: &Arc<WaitQueue>) {
+        self.rx_wait.subscribe(wq);
     }
 
     pub fn poll(&self, events: PollEvents) -> PollEvents {

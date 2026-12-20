@@ -7,7 +7,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use r20_core::dev_iface::NetDevice;
 use r20_core::errno::{Errno, SysResult};
@@ -16,13 +16,13 @@ use r20_core::net_iface::{
     SockType, SocketAddr, SocketOps, SOCK_CLOEXEC, SOCK_NONBLOCK,
 };
 use r20_core::services::KernelServices;
-use r20_core::sync::{IrqSpinLock, LockRank, PollEvents};
+use r20_core::sync::{IrqSpinLock, LockRank, PollEvents, WaitQueue};
 use r20_core::time::Timeval;
-use r20_core::vfs_iface::{FileMode, FileOps, KStat, OpenFlags};
+use r20_core::vfs_iface::{FileMode, FileOps, KStat, OpenFlags, POLL_HW_NET};
 
 use crate::arp::{ArpCache, ArpPacket};
 use crate::eth::{
-    self, EthHeader, InterfaceConfig, MacAddr, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, ETH_RX_BUF_LEN,
+    self, EthHeader, InterfaceConfig, MacAddr, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6,
 };
 use crate::icmp::{
     self, EchoReplyRecord, Icmpv4Action, Icmpv4Packet, Icmpv6Packet, NdpNeighborSolicitation,
@@ -123,6 +123,7 @@ pub struct NetStack {
     unix: UnixRegistry,
     devices: IrqSpinLock<Vec<Arc<dyn NetDevice>>>,
     tx_retry_queue: IrqSpinLock<VecDeque<Vec<u8>>>,
+    tx_retry_len: AtomicUsize,
     use_kernel_devices: AtomicBool,
     has_attached_dev: AtomicBool,
     mac_synced: AtomicBool,
@@ -133,8 +134,11 @@ pub struct NetStack {
     manual_time_ns: AtomicU64,
     fallback_clock_ns: AtomicU64,
     last_expire_ns: AtomicU64,
+    last_tcp_timer_ns: AtomicU64,
+    last_poll_done_ns: AtomicU64,
     next_sock_ino: AtomicU64,
     loopback_draining: AtomicBool,
+    poll_active: AtomicBool,
 }
 
 impl NetStack {
@@ -162,6 +166,7 @@ impl NetStack {
             unix: UnixRegistry::new(),
             devices: IrqSpinLock::with_rank(Vec::new(), LockRank::Socket),
             tx_retry_queue: IrqSpinLock::with_rank(VecDeque::new(), LockRank::Socket),
+            tx_retry_len: AtomicUsize::new(0),
             use_kernel_devices: AtomicBool::new(use_kernel_devices),
             has_attached_dev: AtomicBool::new(false),
             mac_synced: AtomicBool::new(false),
@@ -172,8 +177,11 @@ impl NetStack {
             manual_time_ns: AtomicU64::new(1_000_000_000),
             fallback_clock_ns: AtomicU64::new(1_000_000_000),
             last_expire_ns: AtomicU64::new(0),
+            last_tcp_timer_ns: AtomicU64::new(0),
+            last_poll_done_ns: AtomicU64::new(0),
             next_sock_ino: AtomicU64::new(1),
             loopback_draining: AtomicBool::new(false),
+            poll_active: AtomicBool::new(false),
         })
     }
 
@@ -366,27 +374,61 @@ impl NetStack {
 
     // --- Device enumeration & L2 transmit ---
 
-    fn active_devices(&self) -> Vec<Arc<dyn NetDevice>> {
-        let mut devs = if self.has_attached_dev.load(Ordering::Acquire) {
-            self.devices.lock().clone()
-        } else {
-            Vec::new()
-        };
-        if self.use_kernel_devices.load(Ordering::Acquire) {
-            let kdevs = KernelServices::net_devices();
-            if !kdevs.is_empty() && !self.mac_synced.load(Ordering::Acquire) {
-                self.sync_from_kernel_devices();
+    /// Snapshot active NIC devices into a zero-alloc stack array (up to 4 NICs) with heap fallback.
+    fn collect_active_devices(
+        &self,
+        stack_out: &mut [Option<Arc<dyn NetDevice>>; 4],
+        overflow: &mut Vec<Arc<dyn NetDevice>>,
+    ) -> usize {
+        let mut count = 0usize;
+        if self.has_attached_dev.load(Ordering::Acquire) {
+            let devs = self.devices.lock();
+            for dev in devs.iter() {
+                if count < stack_out.len() {
+                    stack_out[count] = Some(Arc::clone(dev));
+                    count += 1;
+                } else {
+                    overflow.push(Arc::clone(dev));
+                }
             }
-            devs.extend(kdevs);
         }
-        devs
+        if self.use_kernel_devices.load(Ordering::Acquire) {
+            if let Some(dev0) = KernelServices::net_device(0) {
+                if !self.mac_synced.load(Ordering::Acquire) {
+                    self.sync_from_kernel_devices();
+                }
+                if count < stack_out.len() {
+                    stack_out[count] = Some(dev0);
+                    count += 1;
+                } else {
+                    overflow.push(dev0);
+                }
+                let mut idx = 1usize;
+                while let Some(dev) = KernelServices::net_device(idx) {
+                    if count < stack_out.len() {
+                        stack_out[count] = Some(dev);
+                        count += 1;
+                    } else {
+                        overflow.push(dev);
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        count
     }
 
     fn tx_eth_frame_raw(&self, frame: &[u8]) -> SysResult<()> {
-        let devs = self.active_devices();
+        let mut stack_devs: [Option<Arc<dyn NetDevice>>; 4] = [None, None, None, None];
+        let mut overflow = Vec::new();
+        let stack_len = self.collect_active_devices(&mut stack_devs, &mut overflow);
         let cpu = r20_core::sync::current_cpu_id();
         let mut last_err: Option<Errno> = None;
-        for dev in &devs {
+        for dev in stack_devs[..stack_len]
+            .iter()
+            .flatten()
+            .chain(overflow.iter())
+        {
             if dev.link_up() {
                 let num_q = dev.num_queues().max(1);
                 let q = cpu % num_q;
@@ -403,7 +445,7 @@ impl NetStack {
         if let Some(e) = last_err {
             return Err(e);
         }
-        if let Some(dev) = devs.first() {
+        if let Some(Some(dev)) = stack_devs.first() {
             return dev.tx_submit(0, frame);
         }
         // No physical NIC attached (e.g. loopback-only or early boot): drop cleanly without failing loopback.
@@ -412,11 +454,16 @@ impl NetStack {
 
     /// Retry transmitting frames that previously encountered `EAGAIN` on a momentarily full NIC TX ring.
     pub fn drain_tx_retry(&self) -> usize {
+        if self.tx_retry_len.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let mut sent = 0usize;
         loop {
             let front = {
                 let mut q = self.tx_retry_queue.lock();
-                q.pop_front()
+                let item = q.pop_front();
+                self.tx_retry_len.store(q.len(), Ordering::Release);
+                item
             };
             let Some(frame) = front else {
                 break;
@@ -426,6 +473,7 @@ impl NetStack {
                 Err(Errno::EAGAIN) => {
                     let mut q = self.tx_retry_queue.lock();
                     q.push_front(frame);
+                    self.tx_retry_len.store(q.len(), Ordering::Release);
                     break;
                 }
                 Err(_) => {
@@ -437,14 +485,19 @@ impl NetStack {
     }
 
     fn tx_eth_frame(&self, frame: &[u8]) -> SysResult<()> {
-        let _ = self.drain_tx_retry();
-        let has_backlog = !self.tx_retry_queue.lock().is_empty();
-        if has_backlog {
-            let mut q = self.tx_retry_queue.lock();
-            if q.len() < TX_RETRY_MAX_FRAMES {
-                q.push_back(frame.to_vec());
+        if self.tx_retry_len.load(Ordering::Acquire) > 0 {
+            let _ = self.drain_tx_retry();
+            if self.tx_retry_len.load(Ordering::Acquire) > 0 {
+                let mut q = self.tx_retry_queue.lock();
+                if !q.is_empty() {
+                    if q.len() < TX_RETRY_MAX_FRAMES {
+                        q.push_back(frame.to_vec());
+                        self.tx_retry_len.store(q.len(), Ordering::Release);
+                    }
+                    return Ok(());
+                }
+                self.tx_retry_len.store(0, Ordering::Release);
             }
-            return Ok(());
         }
         match self.tx_eth_frame_raw(frame) {
             Ok(()) => Ok(()),
@@ -452,6 +505,7 @@ impl NetStack {
                 let mut q = self.tx_retry_queue.lock();
                 if q.len() < TX_RETRY_MAX_FRAMES {
                     q.push_back(frame.to_vec());
+                    self.tx_retry_len.store(q.len(), Ordering::Release);
                 }
                 Ok(())
             }
@@ -769,51 +823,99 @@ impl NetStack {
         }
     }
 
+    /// Throttled wrapper used by per-socket `poll()` so scanning 30 watched sockets in one
+    /// `epoll_wait`/`poll` sweep doesn't redundantly hammer NIC rings 30 times within 150 us.
+    pub fn poll_devices_throttled(self: &Arc<Self>) -> usize {
+        if !self.use_manual_clock.load(Ordering::Relaxed) && self.loopback.is_empty() {
+            let now = self.now_ns();
+            let last = self.last_poll_done_ns.load(Ordering::Relaxed);
+            if last != 0 && now.saturating_sub(last) < 150_000 {
+                return 0;
+            }
+        }
+        self.poll_devices()
+    }
+
     /// Bounded NAPI-style network progress driver:
-    /// 1. Drains loopback queue up to budget
-    /// 2. Polls every attached/registered `NetDevice` RX queue up to `NAPI_POLL_BUDGET` frames
-    /// 3. Drives TCP retransmit / persist / TIME_WAIT timers
-    /// 4. Periodically expires ARP & NDP caches
+    /// 1. Drains loopback queue up to budget (only when non-empty)
+    /// 2. Polls every attached/registered `NetDevice` RX queue via zero-alloc `rx_poll_batch`
+    /// 3. Flushes coalesced TCP ACKs (only when packets arrived & ACKs are pending)
+    /// 4. Drives TCP retransmit / persist / TIME_WAIT timers (at most every 10 ms in live mode)
+    /// 5. Periodically retries pending ARP requests & expires ARP/NDP caches
     ///
     /// Returns total packets processed in this poll cycle.
     pub fn poll_devices(self: &Arc<Self>) -> usize {
-        let _ = self.drain_tx_retry();
-        let mut processed = self.drain_loopback();
+        if self
+            .poll_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return 0;
+        }
+        struct PollActiveGuard<'a>(&'a AtomicBool);
+        impl Drop for PollActiveGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _active_guard = PollActiveGuard(&self.poll_active);
 
-        let devs = self.active_devices();
-        if !devs.is_empty() {
+        let t0 = r20_core::perf::ticks_now();
+        r20_core::perf::PERF
+            .net_poll_calls
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = self.drain_tx_retry();
+        let mut processed = if !self.loopback.is_empty() {
+            self.drain_loopback()
+        } else {
+            0
+        };
+
+        let mut stack_devs: [Option<Arc<dyn NetDevice>>; 4] = [None, None, None, None];
+        let mut overflow_devs = Vec::new();
+        let stack_len = self.collect_active_devices(&mut stack_devs, &mut overflow_devs);
+        if stack_len > 0 || !overflow_devs.is_empty() {
+            let mut nic_rx = 0usize;
             self.in_rx_batch.store(true, Ordering::Release);
-            let mut rx_buf = [0u8; ETH_RX_BUF_LEN];
-            for dev in &devs {
+            for dev in stack_devs[..stack_len]
+                .iter()
+                .flatten()
+                .chain(overflow_devs.iter())
+            {
                 let num_q = dev.num_queues().max(1);
                 for q in 0..num_q {
-                    let mut budget = NAPI_POLL_BUDGET;
-                    while budget > 0 {
-                        match dev.rx_poll(q, &mut rx_buf) {
-                            Ok(Some(len)) if len > 0 && len <= rx_buf.len() => {
-                                self.rx_eth_frame(&rx_buf[..len]);
-                                processed += 1;
-                                budget -= 1;
-                            }
-                            _ => break,
-                        }
-                    }
+                    nic_rx += dev.rx_poll_batch(q, NAPI_POLL_BUDGET, &mut |frame| {
+                        self.rx_eth_frame(frame);
+                    });
                 }
             }
             self.in_rx_batch.store(false, Ordering::Release);
-            self.tcp.flush_pending_acks(self);
+            processed += nic_rx;
+            if nic_rx > 0 && self.tcp.has_pending_acks() {
+                self.tcp.flush_pending_acks(self);
+            }
         }
 
         let now_ns = self.now_ns();
-        self.tcp.poll_timers(self, now_ns);
+        if self.tcp.active_conn_count() > 0 {
+            let last_t = self.last_tcp_timer_ns.load(Ordering::Relaxed);
+            let manual = self.use_manual_clock.load(Ordering::Relaxed);
+            if manual || last_t == 0 || now_ns < last_t || now_ns.saturating_sub(last_t) >= 10_000_000 {
+                self.last_tcp_timer_ns.store(now_ns, Ordering::Relaxed);
+                self.tcp.poll_timers(self, now_ns);
+            }
+        }
 
         // Actively retry pending ARP requests every 250 ms without waiting for a new TX packet.
-        let retry_targets = self.arp.collect_retry_targets(now_ns);
-        if !retry_targets.is_empty() {
-            let cfg = self.config();
-            for target_ip in retry_targets {
-                let req = ArpPacket::request(cfg.mac, cfg.ipv4, target_ip);
-                let _ = self.tx_eth_frame(&req.to_eth_frame());
+        if self.arp.has_pending() {
+            let retry_targets = self.arp.collect_retry_targets(now_ns);
+            if !retry_targets.is_empty() {
+                let cfg = self.config();
+                for target_ip in retry_targets {
+                    let req = ArpPacket::request(cfg.mac, cfg.ipv4, target_ip);
+                    let _ = self.tx_eth_frame(&req.to_eth_frame());
+                }
             }
         }
 
@@ -830,8 +932,14 @@ impl NetStack {
             }
         }
 
-        processed += self.drain_loopback();
+        if !self.loopback.is_empty() {
+            processed += self.drain_loopback();
+        }
         let _ = self.drain_tx_retry();
+        self.last_poll_done_ns.store(now_ns, Ordering::Release);
+        r20_core::perf::PERF
+            .net_poll_ticks
+            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
         processed
     }
 
@@ -1145,6 +1253,23 @@ impl FileOps for SocketFile {
             SocketKind::Udp(u) => u.poll_event_gen(),
             SocketKind::Unix(u) => u.poll_event_gen(),
             SocketKind::Netlink(nl) => nl.poll_event_gen(),
+        }
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        match &self.kind {
+            SocketKind::Tcp(t) => t.subscribe_poll(wq),
+            SocketKind::Udp(u) => u.subscribe_poll(wq),
+            SocketKind::Unix(u) => u.subscribe_poll(wq),
+            SocketKind::Netlink(nl) => nl.subscribe_poll(wq),
+        }
+        true
+    }
+
+    fn hw_poll_flags(&self) -> u8 {
+        match &self.kind {
+            SocketKind::Tcp(_) | SocketKind::Udp(_) => POLL_HW_NET,
+            SocketKind::Unix(_) | SocketKind::Netlink(_) => 0,
         }
     }
 

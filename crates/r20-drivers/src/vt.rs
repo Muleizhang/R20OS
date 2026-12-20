@@ -458,6 +458,11 @@ impl FileOps for VtFile {
         self.target().poll_events()
     }
 
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.target().waitq.subscribe(wq);
+        true
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         Ok(KStat {
             st_mode: FileMode::chr(0o620).bits(),
@@ -522,6 +527,11 @@ impl CharDevice for VtCharDevice {
 
     fn poll(&self, _events: PollEvents) -> PollEvents {
         self.target().poll_events()
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.target().waitq.subscribe(wq);
+        true
     }
 
     fn dev_rdev(&self) -> u64 {

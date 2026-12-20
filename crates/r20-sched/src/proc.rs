@@ -2939,6 +2939,7 @@ impl Scheduler {
                 }
             }
         }
+        KernelServices::notify_signal_event();
         Ok(())
     }
 
@@ -3168,6 +3169,7 @@ impl Scheduler {
         } else if !masked {
             self.wake_task_arc(&task, false);
         }
+        KernelServices::notify_signal_event();
         Ok(())
     }
 

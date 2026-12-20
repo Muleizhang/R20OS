@@ -2,6 +2,7 @@
 //! RW spinlocks, seqlocks, cache-line padding, per-CPU storage, ring buffers, poll events,
 //! and tokenized wait queues.
 
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::fmt;
@@ -962,11 +963,14 @@ struct WaiterEntry {
     wait_seq: u64,
 }
 
-/// SMP-safe wait queue using tokenized `(TaskId, wait_seq)` park/wake handshaking.
+/// SMP-safe wait queue using tokenized `(TaskId, wait_seq)` park/wake handshaking,
+/// with zero-overhead downstream subscriber forwarding (for targeted `epoll`/`poll` wakeups).
 pub struct WaitQueue {
     seq: AtomicU64,
     waiter_count: AtomicUsize,
     waiters: IrqSpinLock<Vec<WaiterEntry>>,
+    sub_count: AtomicUsize,
+    subs: IrqSpinLock<Vec<Weak<WaitQueue>>>,
 }
 
 impl WaitQueue {
@@ -975,6 +979,72 @@ impl WaitQueue {
             seq: AtomicU64::new(0),
             waiter_count: AtomicUsize::new(0),
             waiters: IrqSpinLock::with_rank(Vec::new(), LockRank::WaitQueue),
+            sub_count: AtomicUsize::new(0),
+            subs: IrqSpinLock::with_rank(Vec::new(), LockRank::WaitQueue),
+        }
+    }
+
+    /// Subscribe a downstream wait queue (e.g. an `epoll` instance's private `WaitQueue`) so
+    /// wakeups on `self` wake ONLY interested watchers instead of a global thundering herd.
+    pub fn subscribe(&self, downstream: &Arc<WaitQueue>) {
+        let mut subs = self.subs.lock();
+        let target_ptr = Arc::as_ptr(downstream);
+        let mut already = false;
+        subs.retain(|w| {
+            if w.strong_count() == 0 {
+                return false;
+            }
+            if w.as_ptr() == target_ptr {
+                already = true;
+            }
+            true
+        });
+        if !already {
+            subs.push(Arc::downgrade(downstream));
+        }
+        self.sub_count.store(subs.len(), Ordering::SeqCst);
+    }
+
+    /// Lock-free check whether any task or downstream subscriber is currently attached.
+    #[inline]
+    pub fn has_waiters(&self) -> bool {
+        self.waiter_count.load(Ordering::Acquire) > 0
+            || self.sub_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Notify any downstream subscribed `WaitQueue`s (e.g. `epoll`/`poll` instances) without
+    /// holding any lock across the downstream `wake_all()` call.
+    fn notify_subscribers(&self, depth: u8) {
+        if depth >= 4 || self.sub_count.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut stack_live: [Option<Arc<WaitQueue>>; 8] =
+            [None, None, None, None, None, None, None, None];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<Arc<WaitQueue>> = Vec::new();
+        {
+            let mut subs = self.subs.lock();
+            subs.retain(|w| match w.upgrade() {
+                Some(arc) => {
+                    if stack_len < stack_live.len() {
+                        stack_live[stack_len] = Some(arc);
+                        stack_len += 1;
+                    } else {
+                        overflow.push(arc);
+                    }
+                    true
+                }
+                None => false,
+            });
+            self.sub_count.store(subs.len(), Ordering::Release);
+        }
+        for slot in stack_live.iter().take(stack_len) {
+            if let Some(ref wq) = slot {
+                let _ = wq.wake_n_inner(usize::MAX, depth + 1);
+            }
+        }
+        for wq in overflow {
+            let _ = wq.wake_n_inner(usize::MAX, depth + 1);
         }
     }
 
@@ -1049,46 +1119,51 @@ impl WaitQueue {
                 sched.wake_task(tid);
             }
         }
+        self.notify_subscribers(0);
         popped
     }
 
     /// Wake up to `max_wake` waiting tasks, advancing `seq`. Returns number of tasks woken.
     /// Drains via a fixed stack batch (zero heap allocations, IRQ-safe, lock-free when empty).
     pub fn wake_n(&self, max_wake: usize) -> usize {
+        self.wake_n_inner(max_wake, 0)
+    }
+
+    fn wake_n_inner(&self, max_wake: usize, depth: u8) -> usize {
         const BATCH: usize = 16;
         self.seq.fetch_add(1, Ordering::SeqCst);
-        if max_wake == 0 || self.waiter_count.load(Ordering::SeqCst) == 0 {
-            return 0;
-        }
         let mut total = 0usize;
-        let mut remaining = max_wake;
+        if max_wake > 0 && self.waiter_count.load(Ordering::SeqCst) > 0 {
+            let mut remaining = max_wake;
 
-        loop {
-            let mut batch = [TaskId::INVALID; BATCH];
-            let mut count = 0usize;
-            {
-                let mut waiters = self.waiters.lock();
-                let take = remaining.min(BATCH).min(waiters.len());
-                for slot in batch.iter_mut().take(take) {
-                    *slot = waiters.remove(0).task_id;
-                    count += 1;
+            loop {
+                let mut batch = [TaskId::INVALID; BATCH];
+                let mut count = 0usize;
+                {
+                    let mut waiters = self.waiters.lock();
+                    let take = remaining.min(BATCH).min(waiters.len());
+                    for slot in batch.iter_mut().take(take) {
+                        *slot = waiters.remove(0).task_id;
+                        count += 1;
+                    }
+                    self.waiter_count.store(waiters.len(), Ordering::Release);
                 }
-                self.waiter_count.store(waiters.len(), Ordering::Release);
-            }
-            if count == 0 {
-                break;
-            }
-            if let Some(sched) = crate::services::sched() {
-                for &tid in &batch[..count] {
-                    sched.wake_task(tid);
+                if count == 0 {
+                    break;
                 }
-            }
-            total += count;
-            remaining -= count;
-            if remaining == 0 {
-                break;
+                if let Some(sched) = crate::services::sched() {
+                    for &tid in &batch[..count] {
+                        sched.wake_task(tid);
+                    }
+                }
+                total += count;
+                remaining -= count;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
+        self.notify_subscribers(depth);
         total
     }
 

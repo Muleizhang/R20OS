@@ -1112,11 +1112,16 @@ impl DrmFramebuffer {
     }
 }
 
+/// Target 60 Hz VBlank period in nanoseconds (`1 / 60 s = 16.667 ms`).
+pub(crate) const VBLANK_PERIOD_NS: u64 = 16_666_667;
+
 /// Per-client isolated DRM state (`client_caps`, vblank/flip event FIFO, pending-flip gating).
 /// Keyed by explicit `DrmClientFile` ID (high bit set) or process PID (for shared `devfs` opens).
 pub(crate) struct DrmClientSlot {
     pub(crate) client_caps: ClientCaps,
     pub(crate) events: RingBuf<DrmEventVblank>,
+    /// Deferred 60 Hz VBlank page-flip event `(due_mono_ns, user_data)` waiting for next vblank.
+    pub(crate) scheduled_flip: Option<(u64, u64)>,
     pub(crate) pending_flip: bool,
     pub(crate) is_master: bool,
     pub(crate) lessee_id: Option<u32>,
@@ -1127,6 +1132,7 @@ impl DrmClientSlot {
         Self {
             client_caps: ClientCaps::default(),
             events: RingBuf::with_capacity(64),
+            scheduled_flip: None,
             pending_flip: false,
             is_master: true,
             lessee_id: None,
@@ -1145,6 +1151,7 @@ pub(crate) struct DrmCardState {
     pub(crate) crtc_x: u32,
     pub(crate) crtc_y: u32,
     pub(crate) vblank_seq: u32,
+    pub(crate) last_flip_due_ns: u64,
     pub(crate) clients: BTreeMap<u64, DrmClientSlot>,
     pub(crate) kms: DrmKmsState,
     pub(crate) scanout_stats: ScanoutStats,
@@ -1167,6 +1174,7 @@ impl DrmCardState {
             crtc_x: 0,
             crtc_y: 0,
             vblank_seq: 0,
+            last_flip_due_ns: 0,
             clients: BTreeMap::new(),
             kms: DrmKmsState::new(width, height),
             scanout_stats: ScanoutStats::default(),
@@ -1175,6 +1183,39 @@ impl DrmCardState {
             last_scanned_buf: None,
             stats_checksum_dirty: false,
         }
+    }
+
+    /// Promote any deferred 60 Hz VBlank page-flip events whose `due_ns <= now_ns` into each
+    /// client's readable event FIFO.
+    pub(crate) fn advance_scheduled_flips(&mut self, now_ns: u64) -> bool {
+        let mut fired = false;
+        let tv_sec = (now_ns / 1_000_000_000) as u32;
+        let tv_usec = ((now_ns % 1_000_000_000) / 1_000) as u32;
+        let mut seq = self.vblank_seq;
+        for cli in self.clients.values_mut() {
+            if let Some((due_ns, user_data)) = cli.scheduled_flip {
+                if now_ns >= due_ns {
+                    cli.scheduled_flip = None;
+                    seq = seq.wrapping_add(1);
+                    let ev = DrmEventVblank {
+                        kind: DRM_EVENT_FLIP_COMPLETE,
+                        length: size_of::<DrmEventVblank>() as u32,
+                        user_data,
+                        tv_sec,
+                        tv_usec,
+                        sequence: seq,
+                        crtc_id: DRM_CRTC_ID,
+                    };
+                    if cli.events.is_full() {
+                        let _ = cli.events.pop();
+                    }
+                    let _ = cli.events.push(ev);
+                    fired = true;
+                }
+            }
+        }
+        self.vblank_seq = seq;
+        fired
     }
 
     pub(crate) fn client_mut(&mut self, key: u64) -> &mut DrmClientSlot {
@@ -1328,8 +1369,20 @@ impl DrmDevice {
             .and_then(|r| r.clamp(width, height))
             .map(|r| (r.x, r.y, r.w, r.h));
 
+        if let Some((_, _, tw, th, _)) = t_tuple {
+            r20_core::perf::PERF
+                .drm_transfer_pixels
+                .fetch_add((tw as u64) * (th as u64), Ordering::Relaxed);
+        }
+        let t0 = r20_core::perf::ticks_now();
         self.backend
             .present_2d(0, res_id, width, height, need_set_scanout, t_tuple, f_tuple)?;
+        r20_core::perf::PERF
+            .gpu_present_calls
+            .fetch_add(1, Ordering::Relaxed);
+        r20_core::perf::PERF
+            .gpu_present_ticks
+            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
 
         let mut st = self.state.lock();
         st.active_scanout_res = res_id;
@@ -1419,6 +1472,66 @@ impl DrmDevice {
     /// Look up a dumb buffer by handle (useful for kernel callers and host tests).
     pub fn get_dumb_buffer(&self, handle: u32) -> Option<Arc<DumbBuffer>> {
         self.state.lock().handles.get(&handle).cloned()
+    }
+
+    /// Current kernel monotonic timestamp in nanoseconds when a live HAL clock is registered
+    /// (`None` in host unit tests without HAL, which preserves immediate synchronous flip events).
+    pub(crate) fn monotonic_now_ns() -> Option<u64> {
+        let hal = KernelServices::hal()?;
+        let freq = hal.ticks_per_sec();
+        if freq == 0 {
+            return None;
+        }
+        let ticks = hal.ticks();
+        let vdso = KernelServices::read_vdso();
+        let ts = vdso.read_monotonic(ticks);
+        if ts.tv_sec > 0 || ts.tv_nsec > 0 {
+            return Some(ts.to_nanos());
+        }
+        Some(((ticks as u128 * 1_000_000_000u128) / freq as u128) as u64)
+    }
+
+    /// Emit `DRM_EVENT_FLIP_COMPLETE` immediately (for async flips or host unit tests) or pace
+    /// synchronized flips cleanly onto the 60 Hz VBlank grid (`16.667 ms`).
+    /// Returns `true` if an event is immediately queued in `cli.events` and waiters should wake.
+    pub(crate) fn emit_or_schedule_flip_locked(
+        st: &mut DrmCardState,
+        client_key: u64,
+        user_data: u64,
+        is_async: bool,
+    ) -> bool {
+        if !is_async {
+            if let Some(now_ns) = Self::monotonic_now_ns() {
+                let grid_next =
+                    ((now_ns / VBLANK_PERIOD_NS) + 1).saturating_mul(VBLANK_PERIOD_NS);
+                let due_ns = if st.last_flip_due_ns >= grid_next {
+                    st.last_flip_due_ns.saturating_add(VBLANK_PERIOD_NS)
+                } else {
+                    grid_next
+                };
+                st.last_flip_due_ns = due_ns;
+                st.client_mut(client_key).scheduled_flip = Some((due_ns, user_data));
+                return false;
+            }
+        }
+        st.vblank_seq = st.vblank_seq.wrapping_add(1);
+        let seq = st.vblank_seq;
+        let (tv_sec, tv_usec) = Self::now_sec_usec();
+        let ev = DrmEventVblank {
+            kind: DRM_EVENT_FLIP_COMPLETE,
+            length: size_of::<DrmEventVblank>() as u32,
+            user_data,
+            tv_sec,
+            tv_usec,
+            sequence: seq,
+            crtc_id: DRM_CRTC_ID,
+        };
+        let cli = st.client_mut(client_key);
+        if cli.events.is_full() {
+            let _ = cli.events.pop();
+        }
+        let _ = cli.events.push(ev);
+        true
     }
 
     pub(crate) fn now_sec_usec() -> (u32, u32) {
@@ -1998,9 +2111,13 @@ impl DrmDevice {
         }
 
         let want_event = (req.flags & DRM_MODE_PAGE_FLIP_EVENT) != 0;
+        let is_async = (req.flags & DRM_MODE_PAGE_FLIP_ASYNC) != 0;
 
         let (buf, _owned_res, res_id, width, height, pitch) = {
             let mut st = self.state.lock();
+            if let Some(now_ns) = Self::monotonic_now_ns() {
+                st.advance_scheduled_flips(now_ns);
+            }
             if st.client_mut(client_key).pending_flip {
                 return Err(Errno::EBUSY);
             }
@@ -2028,34 +2145,20 @@ impl DrmDevice {
         }
         drop(buf);
 
-        {
+        let wake_now = {
             let mut st = self.state.lock();
             st.crtc_fb_id = req.fb_id;
             st.kms.plane.fb_id = req.fb_id;
             st.kms.plane.crtc_id = DRM_CRTC_ID;
             st.kms.crtc.active = 1;
-            st.vblank_seq = st.vblank_seq.wrapping_add(1);
-            let seq = st.vblank_seq;
-
             if want_event {
-                let (tv_sec, tv_usec) = Self::now_sec_usec();
-                let ev = DrmEventVblank {
-                    kind: DRM_EVENT_FLIP_COMPLETE,
-                    length: size_of::<DrmEventVblank>() as u32,
-                    user_data: req.user_data,
-                    tv_sec,
-                    tv_usec,
-                    sequence: seq,
-                    crtc_id: DRM_CRTC_ID,
-                };
-                let cli = st.client_mut(client_key);
-                if cli.events.is_full() {
-                    let _ = cli.events.pop();
-                }
-                let _ = cli.events.push(ev);
+                Self::emit_or_schedule_flip_locked(&mut st, client_key, req.user_data, is_async)
+            } else {
+                st.vblank_seq = st.vblank_seq.wrapping_add(1);
+                false
             }
-        }
-        if want_event {
+        };
+        if wake_now {
             self.waitq.wake_all();
             KernelServices::notify_io_event();
         }
@@ -2097,8 +2200,11 @@ impl DrmDevice {
         }
 
         loop {
-            {
+            let scheduled_due: Option<u64> = {
                 let mut st = self.state.lock();
+                if let Some(now_ns) = Self::monotonic_now_ns() {
+                    st.advance_scheduled_flips(now_ns);
+                }
                 if let Some(cli) = st.clients.get_mut(&client_key) {
                     if !cli.events.is_empty() {
                         let mut written = 0usize;
@@ -2118,30 +2224,48 @@ impl DrmDevice {
                             buf[written..written + ev_sz].copy_from_slice(bytes);
                             written += ev_sz;
                         }
-                        if cli.events.is_empty() {
+                        if cli.events.is_empty() && cli.scheduled_flip.is_none() {
                             cli.pending_flip = false;
                         }
                         return Ok(written);
                     }
+                    cli.scheduled_flip.map(|(due_ns, _)| due_ns)
+                } else {
+                    None
                 }
-            }
+            };
             if nonblock || KernelServices::sched().is_none() {
                 return Err(Errno::EAGAIN);
             }
+            if let Some(due_ns) = scheduled_due {
+                if let Some(now_ns) = Self::monotonic_now_ns() {
+                    let rem = due_ns.saturating_sub(now_ns);
+                    if rem > 0 {
+                        if let Some(sched) = KernelServices::sched() {
+                            sched.sleep_ns(rem)?;
+                        }
+                    }
+                    continue;
+                }
+            }
             self.waitq.wait_until(|| {
-                self.state
-                    .lock()
-                    .client_ref(client_key)
-                    .map(|c| !c.events.is_empty())
+                let mut st = self.state.lock();
+                if let Some(now_ns) = Self::monotonic_now_ns() {
+                    st.advance_scheduled_flips(now_ns);
+                }
+                st.client_ref(client_key)
+                    .map(|c| !c.events.is_empty() || c.scheduled_flip.is_some())
                     .unwrap_or(false)
             })?;
         }
     }
 
     pub(crate) fn poll_events_for_client(&self, client_key: u64) -> PollEvents {
-        let ready = self
-            .state
-            .lock()
+        let mut st = self.state.lock();
+        if let Some(now_ns) = Self::monotonic_now_ns() {
+            st.advance_scheduled_flips(now_ns);
+        }
+        let ready = st
             .client_ref(client_key)
             .map(|c| !c.events.is_empty())
             .unwrap_or(false);
@@ -2150,6 +2274,15 @@ impl DrmDevice {
         } else {
             PollEvents::EMPTY
         }
+    }
+
+    pub(crate) fn next_flip_deadline_for_client(&self, client_key: u64) -> Option<u64> {
+        let st = self.state.lock();
+        let cli = st.client_ref(client_key)?;
+        if !cli.events.is_empty() {
+            return Some(Self::monotonic_now_ns().unwrap_or(0));
+        }
+        cli.scheduled_flip.map(|(due_ns, _)| due_ns)
     }
 
     pub(crate) fn ioctl_for_client(
@@ -2226,6 +2359,15 @@ impl FileOps for DrmDevice {
 
     fn poll(&self, _events: PollEvents) -> PollEvents {
         self.poll_events_for_client(Self::current_process_client_key())
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.waitq.subscribe(wq);
+        true
+    }
+
+    fn next_poll_deadline_ns(&self) -> Option<u64> {
+        self.next_flip_deadline_for_client(Self::current_process_client_key())
     }
 
     fn mmap_frame(&self, page_offset: u64) -> SysResult<FrameRef> {

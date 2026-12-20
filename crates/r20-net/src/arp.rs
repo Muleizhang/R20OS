@@ -3,6 +3,7 @@
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use r20_core::net_iface::Ipv4Addr;
 use r20_core::sync::{IrqSpinLock, LockRank};
@@ -190,6 +191,7 @@ pub struct ArpRxAction {
 /// Thread-safe ARP cache and pending resolution queue.
 pub struct ArpCache {
     inner: IrqSpinLock<ArpCacheInner>,
+    pending_count: AtomicUsize,
 }
 
 impl ArpCache {
@@ -202,7 +204,14 @@ impl ArpCache {
                 },
                 LockRank::Socket,
             ),
+            pending_count: AtomicUsize::new(0),
         }
+    }
+
+    /// Lock-free check whether any IPv4 packets are awaiting ARP resolution.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.pending_count.load(Ordering::Acquire) > 0
     }
 
     /// Look up a cached MAC address for `ip` if still fresh at `now_ns`.
@@ -259,10 +268,12 @@ impl ArpCache {
                 permanent,
             },
         );
-        match inner.pending.remove(&ip) {
+        let drained = match inner.pending.remove(&ip) {
             Some(q) => q.packets.into_iter().collect(),
             None => Vec::new(),
-        }
+        };
+        self.pending_count.store(inner.pending.len(), Ordering::Release);
+        drained
     }
 
     /// Queue an IPv4 packet waiting for ARP resolution of `next_hop`.
@@ -278,14 +289,16 @@ impl ArpCache {
             entry.packets.pop_front();
         }
         entry.packets.push_back(ipv4_pkt);
-        if entry.last_request_ns == 0
+        let need_req = if entry.last_request_ns == 0
             || now_ns.saturating_sub(entry.last_request_ns) >= ARP_REQUEST_MIN_INTERVAL_NS
         {
             entry.last_request_ns = now_ns;
             true
         } else {
             false
-        }
+        };
+        self.pending_count.store(inner.pending.len(), Ordering::Release);
+        need_req
     }
 
     /// Process an incoming ARP packet, updating the cache and producing any reply/flushed packets.
@@ -345,6 +358,7 @@ impl ArpCache {
         inner
             .pending
             .retain(|_, q| now_ns.saturating_sub(q.created_ns) <= ARP_PENDING_TTL_NS);
+        self.pending_count.store(inner.pending.len(), Ordering::Release);
     }
 
     /// Return current number of cached entries.

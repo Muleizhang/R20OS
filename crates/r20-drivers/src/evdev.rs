@@ -974,6 +974,15 @@ impl FileOps for EvdevDevice {
         revents
     }
 
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.waitq.subscribe(wq);
+        true
+    }
+
+    fn hw_poll_flags(&self) -> u8 {
+        r20_core::vfs_iface::POLL_HW_DRIVER
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         Ok(KStat {
             st_mode: FileMode::chr(0o660).bits(),
@@ -1166,6 +1175,16 @@ impl FileOps for EvdevClient {
         revents
     }
 
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.inner.waitq.subscribe(wq);
+        self.device.waitq.subscribe(wq);
+        true
+    }
+
+    fn hw_poll_flags(&self) -> u8 {
+        r20_core::vfs_iface::POLL_HW_DRIVER
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         self.device.stat()
     }
@@ -1212,6 +1231,14 @@ impl CharDevice for EvdevCharDevice {
 
     fn poll(&self, events: PollEvents) -> PollEvents {
         self.evdev.poll(events)
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.evdev.subscribe_poll(wq)
+    }
+
+    fn hw_poll_flags(&self) -> u8 {
+        r20_core::vfs_iface::POLL_HW_DRIVER
     }
 
     fn dev_rdev(&self) -> u64 {

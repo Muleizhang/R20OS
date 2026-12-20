@@ -318,11 +318,18 @@ impl TlbBatch {
 
     #[inline]
     fn send_remote(cb: Option<&RemoteTlbFlushFn>, cpu_mask: u64, va: VirtAddr, len: usize) {
+        let t0 = r20_core::perf::ticks_now();
         if let Some(f) = cb {
             f(cpu_mask, va, len);
         } else if let Some(hal) = KernelServices::hal() {
             hal.remote_tlb_flush(cpu_mask, va, len);
         }
+        r20_core::perf::PERF
+            .tlb_shootdowns
+            .fetch_add(1, Ordering::Relaxed);
+        r20_core::perf::PERF
+            .tlb_shootdown_ticks
+            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
     }
 }
 
@@ -1808,13 +1815,24 @@ impl AddressSpaceOps for AddressSpace {
     }
 
     fn handle_page_fault(&self, fault: PageFaultInfo) -> SysResult<()> {
+        struct PfPerfGuard(u64);
+        impl Drop for PfPerfGuard {
+            #[inline]
+            fn drop(&mut self) {
+                r20_core::perf::PERF.pf_total.fetch_add(1, Ordering::Relaxed);
+                r20_core::perf::PERF
+                    .pf_ticks
+                    .fetch_add(r20_core::perf::ticks_now().wrapping_sub(self.0), Ordering::Relaxed);
+            }
+        }
+        let _pf_guard = PfPerfGuard(r20_core::perf::ticks_now());
         let fault_va = fault.fault_addr;
         let page_va = fault_va.page_align_down();
 
         for _attempt in 0..8 {
             // Phase 1: check VMA permissions, COW faults, and anonymous demand allocation.
             // Avoid cloning `Vma` or zero-initializing `TlbBatch` (536 B) on the hot 4 KiB demand path!
-            let file_fetch: Option<(Arc<dyn FileOps>, u64, bool)> = {
+            let file_fetch: Option<(Arc<dyn FileOps>, u64, bool, VirtAddr)> = {
                 let mut inner = self.inner.lock();
                 let (vma_prot, vma_advice, vma_is_shared, vma_start, vma_end, vma_flags, vma_has_file) = {
                     let vma = inner.vmas.find(fault_va).ok_or(Errno::EFAULT)?;
@@ -1852,6 +1870,7 @@ impl AddressSpaceOps for AddressSpace {
 
                     // Case A: Write fault on a COW mapping.
                     if fault.is_write && cur_flags.contains(PageFlags::COW) {
+                        r20_core::perf::PERF.pf_cow.fetch_add(1, Ordering::Relaxed);
                         let mut tlb = TlbBatch::new();
                         if is_huge {
                             if is_2m_frame_exclusive(self.frame_alloc(), cur_pa)
@@ -1922,9 +1941,15 @@ impl AddressSpaceOps for AddressSpace {
                     let file_byte_off = vma
                         .file_offset
                         .saturating_add(page_va.as_u64() - vma_start.as_u64());
-                    Some((Arc::clone(vma.file.as_ref().unwrap()), file_byte_off, vma_is_shared))
+                    Some((
+                        Arc::clone(vma.file.as_ref().unwrap()),
+                        file_byte_off,
+                        vma_is_shared,
+                        vma_end,
+                    ))
                 } else {
                     // Anonymous demand paging: try 2 MiB THP first when eligible!
+                    r20_core::perf::PERF.pf_anon.fetch_add(1, Ordering::Relaxed);
                     let thp_eligible = if vma_is_shared
                         || vma_advice.hugepage == HugePageAdvice::NoHugePage
                         || (vma_end.as_u64() - vma_start.as_u64()) < HUGE_PAGE_SIZE as u64
@@ -1979,11 +2004,29 @@ impl AddressSpaceOps for AddressSpace {
 
             // Phase 2: File-backed demand paging performed OUTSIDE `AddressSpace` lock
             // (preserving `LockRank::File (40) < LockRank::AddressSpace (60)`).
-            let (file, file_byte_off, is_shared) = file_fetch.unwrap();
+            r20_core::perf::PERF.pf_file.fetch_add(1, Ordering::Relaxed);
+            let (file, file_byte_off, is_shared, snap_vma_end) = file_fetch.unwrap();
             let file_page_idx = file_byte_off / PAGE_SIZE as u64;
+
+            let mut fault_around: [Option<FrameRef>; 15] = [const { None }; 15];
+            let mut fault_around_len = 0usize;
 
             let (frame, is_private_owned_copy) = match file.mmap_frame(file_page_idx) {
                 Ok(file_frame) => {
+                    if !fault.is_write {
+                        let max_extra = (((snap_vma_end
+                            .as_u64()
+                            .saturating_sub(page_va.as_u64()))
+                            / PAGE_SIZE as u64)
+                            .saturating_sub(1))
+                        .min(fault_around.len() as u64) as usize;
+                        if max_extra > 0 {
+                            fault_around_len = file.try_cached_mmap_frames(
+                                file_page_idx + 1,
+                                &mut fault_around[..max_extra],
+                            );
+                        }
+                    }
                     if is_shared {
                         // Zero-copy shared file mapping (memfd / page cache / DRM dumb buffer).
                         (file_frame, false)
@@ -2011,53 +2054,86 @@ impl AddressSpaceOps for AddressSpace {
 
             // Re-acquire `AddressSpace` lock and strictly re-verify VMA identity, offset, sharedness,
             // AND permissions (closing any TOCTOU window with concurrent `mprotect`/`munmap`/`mmap`).
-            let mut inner = self.inner.lock();
-            let cur_vma = inner.vmas.find(fault_va).ok_or(Errno::EFAULT)?;
-            if cur_vma.prot == MmapProt::NONE {
-                return Err(Errno::EACCES);
-            }
-            if fault.is_write && !cur_vma.prot.contains(MmapProt::WRITE) {
-                return Err(Errno::EACCES);
-            }
-            if fault.is_exec && !cur_vma.prot.contains(MmapProt::EXEC) {
-                return Err(Errno::EACCES);
-            }
-            if !fault.is_write && !fault.is_exec && !cur_vma.prot.contains(MmapProt::READ) {
-                return Err(Errno::EACCES);
-            }
+            let map_result: SysResult<bool> = {
+                let mut inner = self.inner.lock();
+                let cur_vma = inner.vmas.find(fault_va).ok_or(Errno::EFAULT)?;
+                if cur_vma.prot == MmapProt::NONE {
+                    return Err(Errno::EACCES);
+                }
+                if fault.is_write && !cur_vma.prot.contains(MmapProt::WRITE) {
+                    return Err(Errno::EACCES);
+                }
+                if fault.is_exec && !cur_vma.prot.contains(MmapProt::EXEC) {
+                    return Err(Errno::EACCES);
+                }
+                if !fault.is_write && !fault.is_exec && !cur_vma.prot.contains(MmapProt::READ) {
+                    return Err(Errno::EACCES);
+                }
 
-            let same_file = matches!(&cur_vma.file, Some(f) if Arc::ptr_eq(f, &file));
-            let same_off = cur_vma
-                .file_offset
-                .saturating_add(page_va.as_u64() - cur_vma.start.as_u64())
-                == file_byte_off;
-            let same_shared = cur_vma.is_shared() == is_shared;
-            if !same_file || !same_off || !same_shared {
-                // VMA was replaced while I/O was in flight -> drop stale frame and retry Phase 1.
-                drop(inner);
-                drop(frame);
-                continue;
-            }
+                let cur_vma_end = cur_vma.end;
+                let cur_vma_prot = cur_vma.prot;
+                let same_file = matches!(&cur_vma.file, Some(f) if Arc::ptr_eq(f, &file));
+                let same_off = cur_vma
+                    .file_offset
+                    .saturating_add(page_va.as_u64() - cur_vma.start.as_u64())
+                    == file_byte_off;
+                let same_shared = cur_vma.is_shared() == is_shared;
+                if !same_file || !same_off || !same_shared {
+                    // VMA was replaced while I/O was in flight -> retry Phase 1 outside lock.
+                    Ok(false)
+                } else if inner.find_mapping_key(fault_va).is_some() {
+                    // Another CPU raced and mapped it while we fetched from the file.
+                    Ok(true)
+                } else {
+                    // Recompute PTE flags from the CURRENT `cur_vma.prot` under lock!
+                    let flags = if is_shared || is_private_owned_copy {
+                        cur_vma_prot.to_page_flags()
+                    } else {
+                        // Always tag shared `MAP_PRIVATE` file frames with `COW` so a later
+                        // `mprotect(PROT_WRITE)` triggers COW instead of mutating the shared file frame.
+                        cur_vma_prot.to_page_flags().difference(PageFlags::WRITE) | PageFlags::COW
+                    };
 
-            if inner.find_mapping_key(fault_va).is_some() {
-                // Another CPU raced and mapped it while we fetched from the file; drop our frame.
-                drop(inner);
-                drop(frame);
+                    inner.pt.map_4k(page_va, frame.pa(), flags)?;
+                    inner.insert_mapping(page_va.as_u64(), MappedEntry { frame: frame.clone(), flags });
+
+                    // Best-effort fault-around: map already-cached consecutive file pages inside
+                    // `cur_vma` in the same lock hold (strictly honoring `cur_vma.end` & COW flags).
+                    for (i, slot) in fault_around[..fault_around_len].iter_mut().enumerate() {
+                        let Some(next_va) = page_va.checked_add(((i + 1) * PAGE_SIZE) as u64) else {
+                            break;
+                        };
+                        if next_va >= cur_vma_end {
+                            break;
+                        }
+                        if inner.find_mapping_key(next_va).is_some() {
+                            continue;
+                        }
+                        if let Some(extra_frame) = slot.take() {
+                            if inner.pt.map_4k(next_va, extra_frame.pa(), flags).is_ok() {
+                                inner.insert_mapping(
+                                    next_va.as_u64(),
+                                    MappedEntry {
+                                        frame: extra_frame,
+                                        flags,
+                                    },
+                                );
+                            } else {
+                                *slot = Some(extra_frame);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(true)
+                }
+            };
+            // Drop any unused frames cleanly outside `self.inner` lock!
+            drop(frame);
+            drop(fault_around);
+            if map_result? {
                 return Ok(());
             }
-
-            // Recompute PTE flags from the CURRENT `cur_vma.prot` under lock!
-            let flags = if is_shared || is_private_owned_copy {
-                cur_vma.prot.to_page_flags()
-            } else {
-                // Always tag shared `MAP_PRIVATE` file frames with `COW` so a later
-                // `mprotect(PROT_WRITE)` triggers COW instead of mutating the shared file frame.
-                cur_vma.prot.to_page_flags().difference(PageFlags::WRITE) | PageFlags::COW
-            };
-
-            inner.pt.map_4k(page_va, frame.pa(), flags)?;
-            inner.insert_mapping(page_va.as_u64(), MappedEntry { frame, flags });
-            return Ok(());
+            continue;
         }
 
         Err(Errno::EAGAIN)

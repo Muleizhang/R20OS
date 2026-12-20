@@ -13,12 +13,12 @@ use r20_core::errno::{Errno, SysResult};
 use r20_core::hal::ArchKind;
 use r20_core::sched_iface::SignalSet;
 use r20_core::services::KernelServices;
-use r20_core::sync::{PollEvents, WaitToken};
+use r20_core::sync::{PollEvents, WaitQueue, WaitToken};
 use r20_core::time::{ClockId, Timespec, Timeval};
 use r20_core::vfs_iface::{FileMode, FileOps, KStat, KStatFs, OpenFlags, SeekFrom};
 
 use crate::process::{
-    create_abi_pipe, current_clock_timespec, current_process, drive_io_poll_once,
+    create_abi_pipe, current_clock_timespec, current_process, drive_io_poll_flags,
     fcntl_record_lock, monotonic_now_ns, normalize_path, release_posix_locks_on_close, AbiEpoll,
     AbiEventFd, AbiMemFd, AbiPipeRead, AbiPipeWrite, AbiTimerFd, FdEntry, SocketFdAdapter,
     DEFAULT_PIPE_CAPACITY,
@@ -2150,20 +2150,31 @@ pub fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: i32) -> SysResult<usize
         monotonic_now_ns().saturating_add((timeout_ms as u64).saturating_mul(1_000_000))
     };
 
-    loop {
-        drive_io_poll_once();
-        let mut ready_count = 0usize;
-        let proc = current_process();
-        for pfd in pfds.iter_mut() {
+    // Resolve all watched FDs once under a single `fd_table` lock acquisition.
+    let proc = current_process();
+    let mut files: Vec<Option<Arc<dyn FileOps>>> = Vec::with_capacity(nfds);
+    {
+        let fdt = proc.fd_table.lock();
+        for pfd in &pfds {
+            if pfd.fd < 0 {
+                files.push(None);
+            } else {
+                files.push(fdt.get(pfd.fd).map(|e| e.file));
+            }
+        }
+    }
+
+    let probe_all = |pfds: &mut [PollFd], files: &[Option<Arc<dyn FileOps>>]| -> usize {
+        let mut ready = 0usize;
+        for (pfd, file_opt) in pfds.iter_mut().zip(files.iter()) {
             pfd.revents = 0;
             if pfd.fd < 0 {
                 continue;
             }
-            let file_opt = proc.fd_table.lock().get(pfd.fd).map(|e| e.file);
             match file_opt {
                 None => {
                     pfd.revents = PollEvents::POLLNVAL.bits() as i16;
-                    ready_count += 1;
+                    ready += 1;
                 }
                 Some(file) => {
                     let req = PollEvents::from_bits_truncate(pfd.events as u16 as u32)
@@ -2172,9 +2183,34 @@ pub fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: i32) -> SysResult<usize
                     let got = file.poll(req) & req;
                     if !got.is_empty() {
                         pfd.revents = got.bits() as i16;
-                        ready_count += 1;
+                        ready += 1;
                     }
                 }
+            }
+        }
+        ready
+    };
+
+    // Lazily created per-call private WaitQueue (allocated ONLY when `sys_poll` must block!).
+    let mut sub_state: Option<(Arc<WaitQueue>, bool)> = None;
+
+    loop {
+        r20_core::perf::PERF
+            .poll_loops
+            .fetch_add(1, Ordering::Relaxed);
+        let mut ready_count = probe_all(&mut pfds, &files);
+        let mut hw_flags = 0u8;
+        let mut min_timer_deadline: Option<u64> = None;
+        if ready_count == 0 {
+            for f in files.iter().flatten() {
+                hw_flags |= f.hw_poll_flags();
+                if let Some(td) = f.next_poll_deadline_ns() {
+                    min_timer_deadline = Some(min_timer_deadline.map_or(td, |cur| cur.min(td)));
+                }
+            }
+            if hw_flags != 0 {
+                drive_io_poll_flags(hw_flags);
+                ready_count = probe_all(&mut pfds, &files);
             }
         }
         if ready_count > 0 || timeout_ms == 0 || monotonic_now_ns() >= deadline {
@@ -2189,26 +2225,25 @@ pub fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: i32) -> SysResult<usize
         let Some(sched) = KernelServices::sched() else {
             return Ok(0);
         };
-        let wq = KernelServices::io_event_waitq();
+        let (priv_wq, all_subscribed) = sub_state.get_or_insert_with(|| {
+            let wq = Arc::new(WaitQueue::new());
+            let mut all_sub = true;
+            for f in files.iter().flatten() {
+                if !f.subscribe_poll(&wq) {
+                    all_sub = false;
+                }
+            }
+            (wq, all_sub)
+        });
+        let wq: &WaitQueue = if *all_subscribed {
+            priv_wq
+        } else {
+            KernelServices::io_event_waitq()
+        };
         let task_id = sched.current_task_id();
         let task_wake_seq = sched.current_wake_seq();
         let q_token = wq.prepare_wait(task_id);
-        let mut ready2 = 0usize;
-        for pfd in pfds.iter_mut() {
-            if pfd.fd < 0 {
-                continue;
-            }
-            if let Some(file) = proc.fd_table.lock().get(pfd.fd).map(|e| e.file) {
-                let req = PollEvents::from_bits_truncate(pfd.events as u16 as u32)
-                    | PollEvents::POLLERR
-                    | PollEvents::POLLHUP;
-                let got = file.poll(req) & req;
-                if !got.is_empty() {
-                    pfd.revents = got.bits() as i16;
-                    ready2 += 1;
-                }
-            }
-        }
+        let ready2 = probe_all(&mut pfds, &files);
         if ready2 > 0 {
             wq.finish_wait(q_token);
             for (i, pfd) in pfds.iter().enumerate() {
@@ -2223,7 +2258,22 @@ pub fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: i32) -> SysResult<usize
             wq.finish_wait(q_token);
             continue;
         }
-        let rem = deadline.saturating_sub(monotonic_now_ns()).min(2_000_000);
+        let eff_deadline = match min_timer_deadline {
+            Some(td) => deadline.min(td),
+            None => deadline,
+        };
+        let max_quantum = if hw_flags != 0 || !*all_subscribed {
+            2_000_000
+        } else {
+            500_000_000
+        };
+        let rem = eff_deadline
+            .saturating_sub(monotonic_now_ns())
+            .min(max_quantum);
+        if rem == 0 {
+            wq.finish_wait(q_token);
+            continue;
+        }
         let park_token = WaitToken {
             task_id,
             wait_seq: if task_wake_seq != 0 {
@@ -2304,14 +2354,10 @@ fn do_select(
     let mut w_out = vec![0u8; nbytes];
     let mut e_out = vec![0u8; nbytes];
 
-    loop {
-        drive_io_poll_once();
-        r_out.fill(0);
-        w_out.fill(0);
-        e_out.fill(0);
-        let mut total_ready = 0usize;
-        let proc = current_process();
-
+    let proc = current_process();
+    let mut watched: Vec<(usize, bool, bool, bool, Arc<dyn FileOps>)> = Vec::new();
+    {
+        let fdt = proc.fd_table.lock();
         for fd in 0..(nfds as usize) {
             let byte = fd / 8;
             let bit = 1u8 << (fd % 8);
@@ -2321,42 +2367,72 @@ fn do_select(
             if !want_r && !want_w && !want_e {
                 continue;
             }
-            let file = proc
-                .fd_table
-                .lock()
-                .get(fd as i32)
-                .map(|e| e.file)
-                .ok_or(Errno::EBADF)?;
-            let mut req = PollEvents::POLLERR | PollEvents::POLLHUP;
-            if want_r {
-                req |= PollEvents::POLLIN;
+            let file = fdt.get(fd as i32).map(|e| e.file).ok_or(Errno::EBADF)?;
+            watched.push((fd, want_r, want_w, want_e, file));
+        }
+    }
+    let mut sub_state: Option<(Arc<WaitQueue>, bool)> = None;
+
+    loop {
+        r20_core::perf::PERF
+            .poll_loops
+            .fetch_add(1, Ordering::Relaxed);
+        let scan_select = |r_out: &mut [u8], w_out: &mut [u8], e_out: &mut [u8]| -> usize {
+            r_out.fill(0);
+            w_out.fill(0);
+            e_out.fill(0);
+            let mut total_ready = 0usize;
+            for &(fd, want_r, want_w, want_e, ref file) in &watched {
+                let byte = fd / 8;
+                let bit = 1u8 << (fd % 8);
+                let mut req = PollEvents::POLLERR | PollEvents::POLLHUP;
+                if want_r {
+                    req |= PollEvents::POLLIN;
+                }
+                if want_w {
+                    req |= PollEvents::POLLOUT;
+                }
+                if want_e {
+                    req |= PollEvents::POLLPRI;
+                }
+                let got = file.poll(req);
+                if want_r
+                    && (got.contains(PollEvents::POLLIN)
+                        || got.contains(PollEvents::POLLHUP)
+                        || got.contains(PollEvents::POLLERR))
+                {
+                    r_out[byte] |= bit;
+                    total_ready += 1;
+                }
+                if want_w
+                    && (got.contains(PollEvents::POLLOUT)
+                        || got.contains(PollEvents::POLLERR)
+                        || got.contains(PollEvents::POLLHUP))
+                {
+                    w_out[byte] |= bit;
+                    total_ready += 1;
+                }
+                if want_e && (got.contains(PollEvents::POLLPRI) || got.contains(PollEvents::POLLERR)) {
+                    e_out[byte] |= bit;
+                    total_ready += 1;
+                }
             }
-            if want_w {
-                req |= PollEvents::POLLOUT;
+            total_ready
+        };
+
+        let mut total_ready = scan_select(&mut r_out, &mut w_out, &mut e_out);
+        let mut hw_flags = 0u8;
+        let mut min_timer_deadline: Option<u64> = None;
+        if total_ready == 0 {
+            for (_, _, _, _, file) in &watched {
+                hw_flags |= file.hw_poll_flags();
+                if let Some(td) = file.next_poll_deadline_ns() {
+                    min_timer_deadline = Some(min_timer_deadline.map_or(td, |cur| cur.min(td)));
+                }
             }
-            if want_e {
-                req |= PollEvents::POLLPRI;
-            }
-            let got = file.poll(req);
-            if want_r
-                && (got.contains(PollEvents::POLLIN)
-                    || got.contains(PollEvents::POLLHUP)
-                    || got.contains(PollEvents::POLLERR))
-            {
-                r_out[byte] |= bit;
-                total_ready += 1;
-            }
-            if want_w
-                && (got.contains(PollEvents::POLLOUT)
-                    || got.contains(PollEvents::POLLERR)
-                    || got.contains(PollEvents::POLLHUP))
-            {
-                w_out[byte] |= bit;
-                total_ready += 1;
-            }
-            if want_e && (got.contains(PollEvents::POLLPRI) || got.contains(PollEvents::POLLERR)) {
-                e_out[byte] |= bit;
-                total_ready += 1;
+            if hw_flags != 0 {
+                drive_io_poll_flags(hw_flags);
+                total_ready = scan_select(&mut r_out, &mut w_out, &mut e_out);
             }
         }
 
@@ -2376,42 +2452,45 @@ fn do_select(
         let Some(sched) = KernelServices::sched() else {
             return Ok(0);
         };
-        let wq = KernelServices::io_event_waitq();
+        let (priv_wq, all_subscribed) = sub_state.get_or_insert_with(|| {
+            let wq = Arc::new(WaitQueue::new());
+            let mut all_sub = true;
+            for (_, _, _, _, file) in &watched {
+                if !file.subscribe_poll(&wq) {
+                    all_sub = false;
+                }
+            }
+            (wq, all_sub)
+        });
+        let wq: &WaitQueue = if *all_subscribed {
+            priv_wq
+        } else {
+            KernelServices::io_event_waitq()
+        };
         let task_id = sched.current_task_id();
         let task_wake_seq = sched.current_wake_seq();
         let q_token = wq.prepare_wait(task_id);
-        let mut any_ready2 = false;
-        for fd in 0..(nfds as usize) {
-            let byte = fd / 8;
-            let bit = 1u8 << (fd % 8);
-            let want_r = readfds_ptr != 0 && (r_in[byte] & bit) != 0;
-            let want_w = writefds_ptr != 0 && (w_in[byte] & bit) != 0;
-            let want_e = exceptfds_ptr != 0 && (e_in[byte] & bit) != 0;
-            if !want_r && !want_w && !want_e {
-                continue;
-            }
-            if let Some(file) = proc.fd_table.lock().get(fd as i32).map(|e| e.file) {
-                let mut req = PollEvents::POLLERR | PollEvents::POLLHUP;
-                if want_r {
-                    req |= PollEvents::POLLIN;
-                }
-                if want_w {
-                    req |= PollEvents::POLLOUT;
-                }
-                if want_e {
-                    req |= PollEvents::POLLPRI;
-                }
-                if !(file.poll(req) & req).is_empty() {
-                    any_ready2 = true;
-                    break;
-                }
-            }
-        }
-        if any_ready2 || wq.is_token_woken(q_token) {
+        let ready2 = scan_select(&mut r_out, &mut w_out, &mut e_out);
+        if ready2 > 0 || wq.is_token_woken(q_token) {
             wq.finish_wait(q_token);
             continue;
         }
-        let rem = deadline.saturating_sub(monotonic_now_ns()).min(2_000_000);
+        let eff_deadline = match min_timer_deadline {
+            Some(td) => deadline.min(td),
+            None => deadline,
+        };
+        let max_quantum = if hw_flags != 0 || !*all_subscribed {
+            2_000_000
+        } else {
+            500_000_000
+        };
+        let rem = eff_deadline
+            .saturating_sub(monotonic_now_ns())
+            .min(max_quantum);
+        if rem == 0 {
+            wq.finish_wait(q_token);
+            continue;
+        }
         let park_token = WaitToken {
             task_id,
             wait_seq: if task_wake_seq != 0 {

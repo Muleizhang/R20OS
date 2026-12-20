@@ -126,6 +126,11 @@ impl NetWaitQueue {
         self.inner.current_seq().wrapping_add(1)
     }
 
+    #[inline]
+    pub fn subscribe(&self, downstream: &Arc<WaitQueue>) {
+        self.inner.subscribe(downstream);
+    }
+
     pub fn wake_one(&self) {
         let _ = self.inner.wake_one();
         KernelServices::notify_io_event();

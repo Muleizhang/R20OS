@@ -544,6 +544,7 @@ fn test_real_ext4_image_rw_extents_checksums_and_remount() {
     // Unlink frag_b and close its open handle so deferred inode destruction frees its blocks.
     vfs.unlink("/", "/mnt/ext4/frag_b.bin").unwrap();
     drop(frag_b);
+    vfs.sync_all().unwrap();
     assert!(ram.flushes() > 0, "ordered metadata flush must issue device flushes");
 
     // 3. Remount a brand-new Ext4Fs from the modified in-RAM image & verify ALL CRC32C checksums!

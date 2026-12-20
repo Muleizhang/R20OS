@@ -8,7 +8,7 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use crate::errno::{Errno, SysResult};
 use crate::mm_iface::FrameRef;
-use crate::sync::PollEvents;
+use crate::sync::{PollEvents, WaitQueue};
 use crate::time::{ClockId, Timespec};
 
 pub type InodeId = u64;
@@ -176,6 +176,7 @@ impl OpenFlags {
     pub const O_APPEND: Self = Self(0o2000);
     pub const O_NONBLOCK: Self = Self(0o4000);
     pub const O_DSYNC: Self = Self(0o10000);
+    pub const O_SYNC: Self = Self(0o4010000);
     pub const O_DIRECT: Self = Self(0o40000);
     pub const O_DIRECTORY: Self = Self(0o200000);
     pub const O_NOFOLLOW: Self = Self(0o400000);
@@ -316,6 +317,11 @@ pub struct Dirent {
     pub name: String,
 }
 
+/// Hardware polling hints returned by [`FileOps::hw_poll_flags`] so `epoll_wait` / `poll`
+/// only drive network or input/serial polling when at least one watched FD actually needs it.
+pub const POLL_HW_NET: u8 = 1 << 0;
+pub const POLL_HW_DRIVER: u8 = 1 << 1;
+
 /// Open file description operations trait (files, pipes, sockets, eventfd, timerfd, epoll, devices).
 pub trait FileOps: Send + Sync {
     fn read(&self, buf: &mut [u8]) -> SysResult<usize>;
@@ -338,9 +344,31 @@ pub trait FileOps: Send + Sync {
     fn poll_event_gen(&self) -> u64 {
         0
     }
+    /// Subscribe `wq` to receive targeted readiness wakeups from this file description.
+    /// Returns `true` if this object natively pushes wakeups to `wq` (avoiding global
+    /// `IO_EVENT_WAITQ` thundering-herd wakeups).
+    fn subscribe_poll(&self, _wq: &Arc<WaitQueue>) -> bool {
+        false
+    }
+    /// Bitmask of hardware poll engines (`POLL_HW_NET` / `POLL_HW_DRIVER`) that can advance
+    /// readiness on this file description. Pure local IPC objects return `0`.
+    fn hw_poll_flags(&self) -> u8 {
+        0
+    }
+    /// Optional absolute monotonic deadline (ns) of the next internal timer expiration
+    /// (e.g. `timerfd`), letting `epoll_wait`/`poll` sleep until the exact expiry.
+    fn next_poll_deadline_ns(&self) -> Option<u64> {
+        None
+    }
     /// Return a refcounted physical frame backing file page `page_offset` for `mmap`.
     fn mmap_frame(&self, _page_offset: u64) -> SysResult<FrameRef> {
         Err(Errno::ENODEV)
+    }
+    /// Non-blocking batch lookup of consecutive already-cached file frames starting at
+    /// `start_page` (for page-fault fault-around). Stops at the first cache miss and returns
+    /// the number of consecutive entries filled in `out[0..count]`.
+    fn try_cached_mmap_frames(&self, _start_page: u64, _out: &mut [Option<FrameRef>]) -> usize {
+        0
     }
     fn seek(&self, _pos: SeekFrom) -> SysResult<u64> {
         Err(Errno::ESPIPE)

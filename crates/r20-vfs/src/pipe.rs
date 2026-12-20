@@ -389,6 +389,15 @@ impl FileOps for PipeRead {
         rev & (events | PollEvents::POLLERR | PollEvents::POLLHUP)
     }
 
+    fn poll_event_gen(&self) -> u64 {
+        self.shared.read_wq.current_seq().wrapping_add(1)
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.shared.read_wq.subscribe(wq);
+        true
+    }
+
     fn stat(&self) -> SysResult<KStat> {
         Ok(self.shared.stat())
     }
@@ -478,6 +487,11 @@ impl FileOps for PipeWrite {
             rev |= PollEvents::POLLOUT | PollEvents::POLLWRNORM;
         }
         rev & (events | PollEvents::POLLERR | PollEvents::POLLHUP)
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.shared.write_wq.subscribe(wq);
+        true
     }
 
     fn stat(&self) -> SysResult<KStat> {

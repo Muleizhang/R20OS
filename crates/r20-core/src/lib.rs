@@ -14,6 +14,7 @@ pub mod hal;
 pub mod log;
 pub mod mm_iface;
 pub mod net_iface;
+pub mod perf;
 pub mod sched_iface;
 pub mod services;
 pub mod sync;

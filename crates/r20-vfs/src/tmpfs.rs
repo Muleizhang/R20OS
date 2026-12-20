@@ -1014,6 +1014,10 @@ impl FileOps for TmpfsFile {
         events & (PollEvents::POLLIN | PollEvents::POLLOUT)
     }
 
+    fn subscribe_poll(&self, _wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        true
+    }
+
     fn mmap_frame(&self, page_offset: u64) -> SysResult<FrameRef> {
         self.inode.mmap_frame_inner(page_offset)
     }

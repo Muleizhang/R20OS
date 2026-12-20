@@ -144,19 +144,33 @@ pub fn lookup_block(
     inode: &Ext4DiskInode,
     logical_block: u32,
 ) -> SysResult<Option<(u64, bool)>> {
+    lookup_extent_run(core, inode, logical_block, 1)
+        .map(|opt| opt.map(|(phys, _len, unw)| (phys, unw)))
+}
+
+/// Look up a physically contiguous run of blocks starting at `logical_block` (capped at `max_blocks`).
+/// Returns `Ok(Some((phys_start, run_len, is_unwritten)))` or `Ok(None)` for a sparse hole.
+pub fn lookup_extent_run(
+    core: &mut Ext4Core,
+    inode: &Ext4DiskInode,
+    logical_block: u32,
+    max_blocks: u32,
+) -> SysResult<Option<(u64, u32, bool)>> {
+    let max_blocks = max_blocks.max(1);
     if inode.uses_extents() {
-        lookup_extent_node(core, inode, &inode.block, logical_block)
+        lookup_extent_run_node(core, inode, &inode.block, logical_block, max_blocks)
     } else {
-        lookup_legacy_block(core, inode, logical_block).map(|opt| opt.map(|p| (p, false)))
+        lookup_legacy_block(core, inode, logical_block).map(|opt| opt.map(|p| (p, 1, false)))
     }
 }
 
-fn lookup_extent_node(
+fn lookup_extent_run_node(
     core: &mut Ext4Core,
     inode: &Ext4DiskInode,
     node_buf: &[u8],
     logical_block: u32,
-) -> SysResult<Option<(u64, bool)>> {
+    max_blocks: u32,
+) -> SysResult<Option<(u64, u32, bool)>> {
     let hdr = ExtentHeader::parse(node_buf)?;
     let count = hdr.entries as usize;
     if 12 + count * 12 > node_buf.len() {
@@ -177,7 +191,8 @@ fn lookup_extent_node(
                 lo = mid + 1;
             } else {
                 let offset = (logical_block - leaf.ee_block) as u64;
-                return Ok(Some((leaf.ee_start + offset, leaf.is_unwritten())));
+                let avail = (end - logical_block).min(max_blocks);
+                return Ok(Some((leaf.ee_start + offset, avail, leaf.is_unwritten())));
             }
         }
         return Ok(None);
@@ -203,9 +218,9 @@ fn lookup_extent_node(
         return Ok(None);
     }
     let chosen = ExtentIdx::parse(&node_buf[12 + (lo - 1) * 12..]);
-    let child_buf = core.read_block(chosen.ei_leaf)?;
+    let child_buf = core.read_block_shared(chosen.ei_leaf)?;
     verify_extent_tail(core, inode, &child_buf)?;
-    lookup_extent_node(core, inode, &child_buf, logical_block)
+    lookup_extent_run_node(core, inode, &child_buf, logical_block, max_blocks)
 }
 
 /// Legacy ext2/ext3 direct + single/double/triple indirect block map lookup.

@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use r20_core::errno::{Errno, SysResult};
 use r20_core::sched_iface::{sig, SignalSet};
 use r20_core::services::KernelServices;
-use r20_core::sync::{LockRank, PollEvents, SpinLock};
+use r20_core::sync::{LockRank, PollEvents, SpinLock, WaitQueue};
 use r20_core::vfs_iface::{FileMode, FileOps, KStat, OpenFlags};
 
 use crate::process::{current_process, next_anon_ino};
@@ -214,6 +214,7 @@ struct SignalfdState {
 pub struct SignalfdFile {
     ino: u64,
     state: SpinLock<SignalfdState>,
+    waitq: WaitQueue,
     nonblock: AtomicBool,
 }
 
@@ -233,6 +234,7 @@ impl SignalfdFile {
                 },
                 LockRank::File,
             ),
+            waitq: WaitQueue::new(),
             nonblock: AtomicBool::new((flags & SFD_NONBLOCK) != 0),
         }))
     }
@@ -266,21 +268,29 @@ impl SignalfdFile {
         if st.queue.len() < MAX_LOCAL_QUEUE {
             st.queue.push_back(info);
         }
+        drop(st);
+        self.waitq.wake_all();
     }
 
     /// Enqueue a signal number only if it is present in `watch_mask`.
     pub fn enqueue_if_watched(&self, signo: u32, pid: u32, uid: u32, code: i32) -> bool {
-        let mut st = self.state.lock();
-        if !st.watch_mask.contains(signo) {
-            return false;
+        let pushed = {
+            let mut st = self.state.lock();
+            if !st.watch_mask.contains(signo) {
+                return false;
+            }
+            if st.queue.len() < MAX_LOCAL_QUEUE {
+                st.queue
+                    .push_back(SignalfdSiginfo::from_signal(signo, pid, uid, code));
+                true
+            } else {
+                false
+            }
+        };
+        if pushed {
+            self.waitq.wake_all();
         }
-        if st.queue.len() < MAX_LOCAL_QUEUE {
-            st.queue
-                .push_back(SignalfdSiginfo::from_signal(signo, pid, uid, code));
-            true
-        } else {
-            false
-        }
+        pushed
     }
 
     /// Attempt to pop one signal from the local queue or consume one matching pending signal
@@ -415,6 +425,12 @@ impl FileOps for SignalfdFile {
         } else {
             PollEvents::EMPTY
         }
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<WaitQueue>) -> bool {
+        self.waitq.subscribe(wq);
+        KernelServices::signal_event_waitq().subscribe(wq);
+        true
     }
 
     fn stat(&self) -> SysResult<KStat> {

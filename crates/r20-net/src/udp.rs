@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 
 use r20_core::errno::{Errno, SysResult};
 use r20_core::net_iface::{Ipv4Addr, Ipv6Addr, SockDomain, SocketAddr};
-use r20_core::sync::{CachePadded, IrqSpinLock, LockRank, PollEvents};
+use r20_core::sync::{CachePadded, IrqSpinLock, LockRank, PollEvents, WaitQueue};
 
 use crate::ipv4::{
     self, transport_checksum_v4, transport_checksum_v6, IPPROTO_UDP, IPV4_DEFAULT_TTL,
@@ -1114,35 +1114,46 @@ impl UdpSocket {
         self.rx_wait.current_seq()
     }
 
+    pub fn subscribe_poll(&self, wq: &Arc<WaitQueue>) {
+        self.rx_wait.subscribe(wq);
+    }
+
     pub fn poll(&self, events: PollEvents) -> PollEvents {
+        let eval = |inner: &UdpInner| -> PollEvents {
+            let mut ready = PollEvents::EMPTY;
+            if !inner.rx_queue.is_empty() || inner.shut_rd {
+                ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM;
+            }
+            if !inner.shut_wr {
+                ready |= PollEvents::POLLOUT | PollEvents::POLLWRNORM;
+            }
+            if inner.shut_rd && inner.shut_wr {
+                ready |= PollEvents::POLLHUP;
+            }
+            if inner.so_error != 0 {
+                ready |= PollEvents::POLLERR;
+            }
+            let always = PollEvents::POLLERR | PollEvents::POLLHUP | PollEvents::POLLNVAL;
+            ready & (events | always)
+        };
+        let (initial, lo_only) = {
+            let inner = self.inner.lock();
+            let lo = inner.local_ip.is_loopback()
+                || inner.peer.map_or(false, |(ip, _)| ip.is_loopback());
+            (eval(&inner), lo)
+        };
+        if !initial.is_empty() {
+            return initial;
+        }
         if let Some(st) = self.stack.upgrade() {
-            let lo_only = {
-                let inner = self.inner.lock();
-                inner.local_ip.is_loopback()
-                    || inner.peer.map_or(false, |(ip, _)| ip.is_loopback())
-            };
             if !lo_only && st.has_external_devices() {
-                st.poll_devices();
+                st.poll_devices_throttled();
             } else {
                 st.drain_loopback();
             }
         }
         let inner = self.inner.lock();
-        let mut ready = PollEvents::EMPTY;
-        if !inner.rx_queue.is_empty() || inner.shut_rd {
-            ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM;
-        }
-        if !inner.shut_wr {
-            ready |= PollEvents::POLLOUT | PollEvents::POLLWRNORM;
-        }
-        if inner.shut_rd && inner.shut_wr {
-            ready |= PollEvents::POLLHUP;
-        }
-        if inner.so_error != 0 {
-            ready |= PollEvents::POLLERR;
-        }
-        let always = PollEvents::POLLERR | PollEvents::POLLHUP | PollEvents::POLLNVAL;
-        ready & (events | always)
+        eval(&inner)
     }
 
     // --- Socket option helpers ---

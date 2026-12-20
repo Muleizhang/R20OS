@@ -8,6 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
+use core::sync::atomic::Ordering;
 
 use r20_core::addr::{PhysAddr, PAGE_SIZE};
 use r20_core::dev_iface::NetDevice;
@@ -188,6 +189,12 @@ impl NetRxQueue {
             let total = (total_len as usize).min(SLOT_STRIDE);
             if total > NET_HDR_SIZE {
                 let payload_len = total - NET_HDR_SIZE;
+                r20_core::perf::PERF
+                    .net_rx_pkts
+                    .fetch_add(1, Ordering::Relaxed);
+                r20_core::perf::PERF
+                    .net_rx_bytes
+                    .fetch_add(payload_len as u64, Ordering::Relaxed);
                 // SAFETY: slot is owned by the driver until reposted right after this batch.
                 let payload = unsafe {
                     core::slice::from_raw_parts(pool.slot_ptr(slot).add(NET_HDR_SIZE), payload_len)
@@ -265,6 +272,12 @@ impl NetRxQueue {
             let total = (total_len as usize).min(SLOT_STRIDE);
             if total > NET_HDR_SIZE {
                 let payload_len = total - NET_HDR_SIZE;
+                r20_core::perf::PERF
+                    .net_rx_pkts
+                    .fetch_add(1, Ordering::Relaxed);
+                r20_core::perf::PERF
+                    .net_rx_bytes
+                    .fetch_add(payload_len as u64, Ordering::Relaxed);
                 // SAFETY: slot is owned by driver until reposted after this callback.
                 let payload = unsafe {
                     core::slice::from_raw_parts(pool.slot_ptr(slot).add(NET_HDR_SIZE), payload_len)
@@ -343,12 +356,16 @@ impl NetTxQueue {
             Some(s) => s,
             None => {
                 // Spin briefly once to allow synchronous/fast mock or hypervisor completion.
+                let t0 = r20_core::perf::ticks_now();
                 for _ in 0..1024 {
                     if self.reclaim_completed() > 0 {
                         break;
                     }
                     core::hint::spin_loop();
                 }
+                r20_core::perf::PERF
+                    .net_tx_wait_ticks
+                    .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
                 self.free_slots.pop().ok_or(Errno::EAGAIN)?
             }
         };
@@ -367,6 +384,12 @@ impl NetTxQueue {
         {
             Ok(head) => {
                 self.head_to_slot[head as usize] = slot as u16;
+                r20_core::perf::PERF
+                    .net_tx_pkts
+                    .fetch_add(1, Ordering::Relaxed);
+                r20_core::perf::PERF
+                    .net_tx_bytes
+                    .fetch_add(pkt.len() as u64, Ordering::Relaxed);
                 Ok(())
             }
             Err(e) => {
@@ -690,6 +713,14 @@ impl NetDevice for VirtioNet {
             }
         }
         Ok(None)
+    }
+
+    fn rx_poll_batch(&self, queue: usize, budget: usize, on_frame: &mut dyn FnMut(&[u8])) -> usize {
+        let n = self.rx_queues.len();
+        let idx = queue % n;
+        let mut rx = self.rx_queues.lock_queue(idx);
+        rx.poll_napi(self.transport.as_ref(), budget, on_frame)
+            .processed
     }
 
     fn tx_submit(&self, queue: usize, pkt: &[u8]) -> SysResult<()> {

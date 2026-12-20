@@ -1,11 +1,12 @@
 //! Device driver interface traits: block, network, GPU/framebuffer, input, and char devices.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 
 use crate::addr::PhysAddr;
 use crate::errno::{Errno, SysResult};
 use crate::mm_iface::FrameRef;
-use crate::sync::PollEvents;
+use crate::sync::{PollEvents, WaitQueue};
 
 /// Block storage device interface (e.g. VirtIO-blk, NVMe, ramdisk).
 pub trait BlockDevice: Send + Sync {
@@ -37,6 +38,22 @@ pub trait NetDevice: Send + Sync {
     /// Poll receive queue `queue` for the next Ethernet frame, copying into `buf`.
     /// Returns `Ok(Some(len))` if a frame was received, `Ok(None)` if no frame is pending.
     fn rx_poll(&self, queue: usize, buf: &mut [u8]) -> SysResult<Option<usize>>;
+    /// Zero-alloc NAPI batch poll strictly on hardware RX queue `queue`, delivering up to
+    /// `budget` frames to `on_frame` and returning the number of frames processed.
+    fn rx_poll_batch(&self, queue: usize, budget: usize, on_frame: &mut dyn FnMut(&[u8])) -> usize {
+        let mut buf = [0u8; 2048];
+        let mut processed = 0usize;
+        while processed < budget {
+            match self.rx_poll(queue, &mut buf) {
+                Ok(Some(len)) if len > 0 && len <= buf.len() => {
+                    on_frame(&buf[..len]);
+                    processed += 1;
+                }
+                _ => break,
+            }
+        }
+        processed
+    }
     /// Submit an Ethernet frame `pkt` on transmit queue `queue`.
     fn tx_submit(&self, queue: usize, pkt: &[u8]) -> SysResult<()>;
     fn link_up(&self) -> bool;
@@ -123,6 +140,18 @@ pub trait CharDevice: Send + Sync {
     }
     fn poll(&self, _events: PollEvents) -> PollEvents {
         PollEvents::POLLIN | PollEvents::POLLOUT
+    }
+    /// Optional targeted poll subscription hook (forwarded by `devfs::CharDeviceFile`).
+    fn subscribe_poll(&self, _wq: &Arc<WaitQueue>) -> bool {
+        false
+    }
+    /// Optional hardware poll flags (`POLL_HW_NET` / `POLL_HW_DRIVER`).
+    fn hw_poll_flags(&self) -> u8 {
+        0
+    }
+    /// Optional absolute monotonic deadline (ns) for timed readiness (e.g. DRM 60 Hz VBlank).
+    fn next_poll_deadline_ns(&self) -> Option<u64> {
+        None
     }
     /// Optional mmap backing frame hook (e.g. DRM dumb-buffer mappings via `/dev/dri/card0`).
     fn mmap_frame(&self, _page_offset: u64) -> SysResult<FrameRef> {

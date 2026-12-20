@@ -41,13 +41,13 @@ const CFG_NUM_QUEUES: usize = 0x22;
 
 const MAX_BLK_QUEUES: usize = 16;
 const DEFAULT_QUEUE_SIZE: u16 = 64;
-/// Per-queue DMA layout: page 0 holds header (offset 0) + status (offset 64);
-/// pages 1..9 hold a 32 KiB contiguous bounce buffer for block transfers.
+/// Per-queue DMA layout: dedicated 1-page header/status buffer (`HDR_OFFSET=0`, `STATUS_OFFSET=64`)
+/// plus a separate power-of-two contiguous data bounce buffer (up to 256 KiB = 64 pages so large
+/// sequential reads/writes complete in a single VirtIO VMEXIT instead of 64 x 4 KiB round-trips).
 const HDR_OFFSET: usize = 0;
 const STATUS_OFFSET: usize = 64;
-const DATA_OFFSET: usize = PAGE_SIZE;
-const DATA_CHUNK_BYTES: usize = 8 * PAGE_SIZE; // 32 KiB per DMA chunk
-const QUEUE_DMA_BYTES: usize = DATA_OFFSET + DATA_CHUNK_BYTES;
+const PREFERRED_DATA_CHUNK_BYTES: usize = 64 * PAGE_SIZE; // 256 KiB (order 6)
+const FALLBACK_DATA_CHUNK_BYTES: usize = 8 * PAGE_SIZE; // 32 KiB (order 3)
 
 /// VirtIO-Blk request header (16 bytes).
 #[repr(C)]
@@ -62,14 +62,30 @@ const _: () = assert!(size_of::<VirtioBlkReqHeader>() == 16);
 
 struct BlkHwQueue {
     vq: VirtQueue,
-    dma: DmaBuffer,
+    hdr_dma: DmaBuffer,
+    data_dma: DmaBuffer,
+    data_chunk_bytes: usize,
 }
 
 impl BlkHwQueue {
     fn new(transport: &dyn VirtioTransport, queue_idx: u16) -> SysResult<Self> {
         let vq = VirtQueue::new(transport, queue_idx, DEFAULT_QUEUE_SIZE)?;
-        let dma = DmaBuffer::alloc_zeroed(QUEUE_DMA_BYTES)?;
-        Ok(Self { vq, dma })
+        let hdr_dma = DmaBuffer::alloc_zeroed(PAGE_SIZE)?;
+        let (data_dma, data_chunk_bytes) =
+            if let Ok(buf) = DmaBuffer::alloc_zeroed(PREFERRED_DATA_CHUNK_BYTES) {
+                (buf, PREFERRED_DATA_CHUNK_BYTES)
+            } else {
+                (
+                    DmaBuffer::alloc_zeroed(FALLBACK_DATA_CHUNK_BYTES)?,
+                    FALLBACK_DATA_CHUNK_BYTES,
+                )
+            };
+        Ok(Self {
+            vq,
+            hdr_dma,
+            data_dma,
+            data_chunk_bytes,
+        })
     }
 
     fn execute_read(
@@ -78,7 +94,8 @@ impl BlkHwQueue {
         sector: u64,
         data: &mut [u8],
     ) -> SysResult<()> {
-        debug_assert!(data.len() <= DATA_CHUNK_BYTES);
+        let t0 = r20_core::perf::ticks_now();
+        debug_assert!(data.len() <= self.data_chunk_bytes);
         let hdr = VirtioBlkReqHeader {
             req_type: VIRTIO_BLK_T_IN,
             reserved: 0,
@@ -86,28 +103,37 @@ impl BlkHwQueue {
         };
         unsafe {
             core::ptr::write_volatile(
-                self.dma.as_mut_ptr().add(HDR_OFFSET) as *mut VirtioBlkReqHeader,
+                self.hdr_dma.as_mut_ptr().add(HDR_OFFSET) as *mut VirtioBlkReqHeader,
                 hdr,
             );
-            core::ptr::write_volatile(self.dma.as_mut_ptr().add(STATUS_OFFSET), 0xFF);
+            core::ptr::write_volatile(self.hdr_dma.as_mut_ptr().add(STATUS_OFFSET), 0xFF);
         }
 
         let chain = [
             DescBuf::readable(
-                self.dma.pa_at(HDR_OFFSET),
+                self.hdr_dma.pa_at(HDR_OFFSET),
                 size_of::<VirtioBlkReqHeader>() as u32,
             ),
-            DescBuf::writable(self.dma.pa_at(DATA_OFFSET), data.len() as u32),
-            DescBuf::writable(self.dma.pa_at(STATUS_OFFSET), 1),
+            DescBuf::writable(self.data_dma.pa_at(0), data.len() as u32),
+            DescBuf::writable(self.hdr_dma.pa_at(STATUS_OFFSET), 1),
         ];
 
         let head = self.vq.submit_and_notify(transport, &chain)?;
         let _ = self.vq.wait_for_used(transport, head)?;
 
-        let status = unsafe { core::ptr::read_volatile(self.dma.as_ptr().add(STATUS_OFFSET)) };
+        let status = unsafe { core::ptr::read_volatile(self.hdr_dma.as_ptr().add(STATUS_OFFSET)) };
+        r20_core::perf::PERF
+            .blk_read_ops
+            .fetch_add(1, Ordering::Relaxed);
+        r20_core::perf::PERF
+            .blk_read_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        r20_core::perf::PERF
+            .blk_read_ticks
+            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
         match status {
             VIRTIO_BLK_S_OK => {
-                data.copy_from_slice(&self.dma.as_slice()[DATA_OFFSET..DATA_OFFSET + data.len()]);
+                data.copy_from_slice(&self.data_dma.as_slice()[..data.len()]);
                 Ok(())
             }
             VIRTIO_BLK_S_UNSUPP => Err(Errno::EOPNOTSUPP),
@@ -121,7 +147,8 @@ impl BlkHwQueue {
         sector: u64,
         data: &[u8],
     ) -> SysResult<()> {
-        debug_assert!(data.len() <= DATA_CHUNK_BYTES);
+        let t0 = r20_core::perf::ticks_now();
+        debug_assert!(data.len() <= self.data_chunk_bytes);
         let hdr = VirtioBlkReqHeader {
             req_type: VIRTIO_BLK_T_OUT,
             reserved: 0,
@@ -129,26 +156,35 @@ impl BlkHwQueue {
         };
         unsafe {
             core::ptr::write_volatile(
-                self.dma.as_mut_ptr().add(HDR_OFFSET) as *mut VirtioBlkReqHeader,
+                self.hdr_dma.as_mut_ptr().add(HDR_OFFSET) as *mut VirtioBlkReqHeader,
                 hdr,
             );
-            core::ptr::write_volatile(self.dma.as_mut_ptr().add(STATUS_OFFSET), 0xFF);
+            core::ptr::write_volatile(self.hdr_dma.as_mut_ptr().add(STATUS_OFFSET), 0xFF);
         }
-        self.dma.as_mut_slice()[DATA_OFFSET..DATA_OFFSET + data.len()].copy_from_slice(data);
+        self.data_dma.as_mut_slice()[..data.len()].copy_from_slice(data);
 
         let chain = [
             DescBuf::readable(
-                self.dma.pa_at(HDR_OFFSET),
+                self.hdr_dma.pa_at(HDR_OFFSET),
                 size_of::<VirtioBlkReqHeader>() as u32,
             ),
-            DescBuf::readable(self.dma.pa_at(DATA_OFFSET), data.len() as u32),
-            DescBuf::writable(self.dma.pa_at(STATUS_OFFSET), 1),
+            DescBuf::readable(self.data_dma.pa_at(0), data.len() as u32),
+            DescBuf::writable(self.hdr_dma.pa_at(STATUS_OFFSET), 1),
         ];
 
         let head = self.vq.submit_and_notify(transport, &chain)?;
         let _ = self.vq.wait_for_used(transport, head)?;
 
-        let status = unsafe { core::ptr::read_volatile(self.dma.as_ptr().add(STATUS_OFFSET)) };
+        let status = unsafe { core::ptr::read_volatile(self.hdr_dma.as_ptr().add(STATUS_OFFSET)) };
+        r20_core::perf::PERF
+            .blk_write_ops
+            .fetch_add(1, Ordering::Relaxed);
+        r20_core::perf::PERF
+            .blk_write_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        r20_core::perf::PERF
+            .blk_write_ticks
+            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
         match status {
             VIRTIO_BLK_S_OK => Ok(()),
             VIRTIO_BLK_S_UNSUPP => Err(Errno::EOPNOTSUPP),
@@ -157,6 +193,7 @@ impl BlkHwQueue {
     }
 
     fn execute_flush(&mut self, transport: &dyn VirtioTransport) -> SysResult<()> {
+        let t0 = r20_core::perf::ticks_now();
         let hdr = VirtioBlkReqHeader {
             req_type: VIRTIO_BLK_T_FLUSH,
             reserved: 0,
@@ -164,24 +201,30 @@ impl BlkHwQueue {
         };
         unsafe {
             core::ptr::write_volatile(
-                self.dma.as_mut_ptr().add(HDR_OFFSET) as *mut VirtioBlkReqHeader,
+                self.hdr_dma.as_mut_ptr().add(HDR_OFFSET) as *mut VirtioBlkReqHeader,
                 hdr,
             );
-            core::ptr::write_volatile(self.dma.as_mut_ptr().add(STATUS_OFFSET), 0xFF);
+            core::ptr::write_volatile(self.hdr_dma.as_mut_ptr().add(STATUS_OFFSET), 0xFF);
         }
 
         let chain = [
             DescBuf::readable(
-                self.dma.pa_at(HDR_OFFSET),
+                self.hdr_dma.pa_at(HDR_OFFSET),
                 size_of::<VirtioBlkReqHeader>() as u32,
             ),
-            DescBuf::writable(self.dma.pa_at(STATUS_OFFSET), 1),
+            DescBuf::writable(self.hdr_dma.pa_at(STATUS_OFFSET), 1),
         ];
 
         let head = self.vq.submit_and_notify(transport, &chain)?;
         let _ = self.vq.wait_for_used(transport, head)?;
 
-        let status = unsafe { core::ptr::read_volatile(self.dma.as_ptr().add(STATUS_OFFSET)) };
+        let status = unsafe { core::ptr::read_volatile(self.hdr_dma.as_ptr().add(STATUS_OFFSET)) };
+        r20_core::perf::PERF
+            .blk_flush_ops
+            .fetch_add(1, Ordering::Relaxed);
+        r20_core::perf::PERF
+            .blk_flush_ticks
+            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
         match status {
             VIRTIO_BLK_S_OK => Ok(()),
             VIRTIO_BLK_S_UNSUPP => Err(Errno::EOPNOTSUPP),
@@ -312,7 +355,7 @@ impl VirtioBlk {
 
         let qidx = queue_idx % self.queues.len();
         let mut q = self.queues.lock_queue(qidx);
-        let max_chunk = (DATA_CHUNK_BYTES / self.block_size) * self.block_size;
+        let max_chunk = (q.data_chunk_bytes / self.block_size) * self.block_size;
         let mut offset = 0usize;
         let mut cur_lba = lba;
 
@@ -349,7 +392,7 @@ impl VirtioBlk {
 
         let qidx = queue_idx % self.queues.len();
         let mut q = self.queues.lock_queue(qidx);
-        let max_chunk = (DATA_CHUNK_BYTES / self.block_size) * self.block_size;
+        let max_chunk = (q.data_chunk_bytes / self.block_size) * self.block_size;
         let mut offset = 0usize;
         let mut cur_lba = lba;
         while offset < buf.len() {

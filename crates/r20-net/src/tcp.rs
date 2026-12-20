@@ -11,11 +11,11 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 use r20_core::errno::{Errno, SysResult};
 use r20_core::net_iface::{Ipv4Addr, Ipv6Addr, SockDomain, SocketAddr};
-use r20_core::sync::{CachePadded, IrqSpinLock, LockRank, PollEvents};
+use r20_core::sync::{CachePadded, IrqSpinLock, LockRank, PollEvents, WaitQueue};
 
 use crate::ipv4::{
     self, transport_checksum_v4, transport_checksum_v6, IPPROTO_TCP, IPV4_DEFAULT_TTL,
@@ -60,9 +60,9 @@ pub const TCP_DEFAULT_KEEPIDLE_S: u32 = 7200;
 pub const TCP_DEFAULT_KEEPINTVL_S: u32 = 75;
 pub const TCP_DEFAULT_KEEPCNT: u32 = 9;
 
-/// Default per-socket receive & send buffer sizes (256 KiB).
-pub const TCP_DEFAULT_RCVBUF: usize = 256 * 1024;
-pub const TCP_DEFAULT_SNDBUF: usize = 256 * 1024;
+/// Default per-socket receive & send buffer sizes (512 KiB for high-BDP HTTPS / Google loads).
+pub const TCP_DEFAULT_RCVBUF: usize = 512 * 1024;
+pub const TCP_DEFAULT_SNDBUF: usize = 512 * 1024;
 /// Maximum congestion window (16 MiB).
 pub const TCP_MAX_CWND: u32 = 16 * 1024 * 1024;
 /// Initial RTO in milliseconds.
@@ -869,6 +869,8 @@ pub struct TcpTable {
     listeners: [CachePadded<IrqSpinLock<Vec<TcpListenEntry>>>; TCP_LISTEN_SHARDS],
     next_ephemeral: AtomicU16,
     isn_counter: AtomicU32,
+    active_conns: AtomicUsize,
+    pending_acks: AtomicUsize,
 }
 
 impl TcpTable {
@@ -882,7 +884,19 @@ impl TcpTable {
             }),
             next_ephemeral: AtomicU16::new(0),
             isn_counter: AtomicU32::new(0x1020_3040),
+            active_conns: AtomicUsize::new(0),
+            pending_acks: AtomicUsize::new(0),
         }
+    }
+
+    #[inline]
+    pub fn note_pending_ack(&self) {
+        self.pending_acks.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn has_pending_acks(&self) -> bool {
+        self.pending_acks.load(Ordering::Acquire) > 0
     }
 
     #[inline]
@@ -998,12 +1012,18 @@ impl TcpTable {
             return Err(Errno::EADDRINUSE);
         }
         shard.push(TcpConnEntry { tuple, sock });
+        self.active_conns.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
     fn unregister_conn(&self, tuple: TcpFourTuple, sock_ptr: *const TcpSocket) {
         let mut shard = self.conns[tuple.shard_idx()].lock();
+        let before = shard.len();
         shard.retain(|e| !(e.tuple == tuple && Arc::as_ptr(&e.sock) == sock_ptr));
+        let removed = before.saturating_sub(shard.len());
+        if removed > 0 {
+            self.active_conns.fetch_sub(removed, Ordering::Release);
+        }
     }
 
     fn lookup_conn(&self, tuple: TcpFourTuple) -> Option<Arc<TcpSocket>> {
@@ -1080,9 +1100,10 @@ impl TcpTable {
         }
     }
 
-    /// Return total number of active connections registered across all shards.
+    /// Return total number of active connections registered across all shards (lock-free O(1)).
+    #[inline]
     pub fn active_conn_count(&self) -> usize {
-        self.conns.iter().map(|s| s.lock().len()).sum()
+        self.active_conns.load(Ordering::Acquire)
     }
 
     /// Propagate an ICMP Destination Unreachable error onto a matching TCP connection in `SynSent`.
@@ -1108,11 +1129,17 @@ impl TcpTable {
 
     /// Flush coalesced delayed ACKs across all active TCP connections at the end of a NIC RX batch.
     pub fn flush_pending_acks(&self, stack: &Arc<NetStack>) {
+        if self.pending_acks.swap(0, Ordering::AcqRel) == 0 {
+            return;
+        }
         let mut batch: Vec<Arc<TcpSocket>> = Vec::new();
         for shard_lock in &self.conns {
             batch.clear();
             {
                 let shard = shard_lock.lock();
+                if shard.is_empty() {
+                    continue;
+                }
                 for e in shard.iter() {
                     batch.push(Arc::clone(&e.sock));
                 }
@@ -1208,11 +1235,17 @@ impl TcpTable {
 
     /// Drive retransmission, persist, keepalive, and TIME_WAIT timers across all active TCP shards.
     pub fn poll_timers(&self, stack: &Arc<NetStack>, now_ns: u64) {
+        if self.active_conns.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut batch: Vec<Arc<TcpSocket>> = Vec::new();
         for shard_lock in &self.conns {
             batch.clear();
             {
                 let shard = shard_lock.lock();
+                if shard.is_empty() {
+                    continue;
+                }
                 for e in shard.iter() {
                     batch.push(Arc::clone(&e.sock));
                 }
@@ -1643,6 +1676,9 @@ impl TcpInner {
             let take = slice.len().min(space);
             if take == 0 {
                 self.ooo_segments.insert(self.rcv_nxt, slice.to_vec());
+                r20_core::perf::PERF
+                    .tcp_ooo_pkts
+                    .fetch_add(1, Ordering::Relaxed);
                 break;
             }
             let written = self.recv_buf.write_bytes(&slice[..take]);
@@ -2767,66 +2803,79 @@ impl TcpSocket {
         self.rx_wait.current_seq()
     }
 
+    pub fn subscribe_poll(&self, wq: &Arc<WaitQueue>) {
+        self.rx_wait.subscribe(wq);
+        self.tx_wait.subscribe(wq);
+        self.accept_wait.subscribe(wq);
+        self.connect_wait.subscribe(wq);
+    }
+
     pub fn poll(&self, events: PollEvents) -> PollEvents {
+        let eval = |inner: &TcpInner| -> PollEvents {
+            let mut ready = PollEvents::EMPTY;
+            match inner.state {
+                TcpState::Listen => {
+                    if !inner.accept_queue.is_empty() {
+                        ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM;
+                    }
+                }
+                TcpState::SynSent | TcpState::SynRcvd => {}
+                TcpState::Established => {
+                    if !inner.recv_buf.is_empty() || inner.shut_rd {
+                        ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM;
+                    }
+                    if !inner.shut_wr && inner.send_buf.len() < inner.sndbuf_size {
+                        ready |= PollEvents::POLLOUT | PollEvents::POLLWRNORM;
+                    }
+                }
+                TcpState::CloseWait => {
+                    ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM | PollEvents::POLLRDHUP;
+                    if !inner.shut_wr && inner.send_buf.len() < inner.sndbuf_size {
+                        ready |= PollEvents::POLLOUT | PollEvents::POLLWRNORM;
+                    }
+                }
+                TcpState::FinWait1 | TcpState::FinWait2 => {
+                    if !inner.recv_buf.is_empty() || inner.shut_rd {
+                        ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM;
+                    }
+                }
+                TcpState::Closing | TcpState::LastAck | TcpState::TimeWait | TcpState::Closed => {
+                    ready |= PollEvents::POLLHUP | PollEvents::POLLIN | PollEvents::POLLRDNORM;
+                    if inner.state == TcpState::Closed && inner.so_error != 0 {
+                        ready |= PollEvents::POLLOUT | PollEvents::POLLWRNORM | PollEvents::POLLERR;
+                    }
+                    if inner.peer_fin {
+                        ready |= PollEvents::POLLRDHUP;
+                    }
+                }
+            }
+            if inner.so_error != 0 {
+                ready |= PollEvents::POLLERR
+                    | PollEvents::POLLHUP
+                    | PollEvents::POLLOUT
+                    | PollEvents::POLLWRNORM;
+            }
+            let always = PollEvents::POLLERR | PollEvents::POLLHUP | PollEvents::POLLNVAL;
+            ready & (events | always)
+        };
+
+        let (initial, need_nic) = {
+            let inner = self.inner.lock();
+            let nic = !inner.remote_ip.is_loopback() && !inner.local_ip.is_loopback();
+            (eval(&inner), nic)
+        };
+        if !initial.is_empty() {
+            return initial;
+        }
         if let Some(st) = self.stack.upgrade() {
-            let need_nic = {
-                let inner = self.inner.lock();
-                !inner.remote_ip.is_loopback() && !inner.local_ip.is_loopback()
-            };
             if need_nic && st.has_external_devices() {
-                st.poll_devices();
+                st.poll_devices_throttled();
             } else {
                 st.drain_loopback();
             }
         }
         let inner = self.inner.lock();
-        let mut ready = PollEvents::EMPTY;
-        match inner.state {
-            TcpState::Listen => {
-                if !inner.accept_queue.is_empty() {
-                    ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM;
-                }
-            }
-            TcpState::SynSent | TcpState::SynRcvd => {
-                // Connecting in progress: neither readable nor writable yet.
-            }
-            TcpState::Established => {
-                if !inner.recv_buf.is_empty() || inner.shut_rd {
-                    ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM;
-                }
-                if !inner.shut_wr && inner.send_buf.len() < inner.sndbuf_size {
-                    ready |= PollEvents::POLLOUT | PollEvents::POLLWRNORM;
-                }
-            }
-            TcpState::CloseWait => {
-                ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM | PollEvents::POLLRDHUP;
-                if !inner.shut_wr && inner.send_buf.len() < inner.sndbuf_size {
-                    ready |= PollEvents::POLLOUT | PollEvents::POLLWRNORM;
-                }
-            }
-            TcpState::FinWait1 | TcpState::FinWait2 => {
-                if !inner.recv_buf.is_empty() || inner.shut_rd {
-                    ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM;
-                }
-            }
-            TcpState::Closing | TcpState::LastAck | TcpState::TimeWait | TcpState::Closed => {
-                ready |= PollEvents::POLLHUP | PollEvents::POLLIN | PollEvents::POLLRDNORM;
-                if inner.state == TcpState::Closed && inner.so_error != 0 {
-                    ready |= PollEvents::POLLOUT | PollEvents::POLLWRNORM | PollEvents::POLLERR;
-                }
-                if inner.peer_fin {
-                    ready |= PollEvents::POLLRDHUP;
-                }
-            }
-        }
-        if inner.so_error != 0 {
-            ready |= PollEvents::POLLERR
-                | PollEvents::POLLHUP
-                | PollEvents::POLLOUT
-                | PollEvents::POLLWRNORM;
-        }
-        let always = PollEvents::POLLERR | PollEvents::POLLHUP | PollEvents::POLLNVAL;
-        ready & (events | always)
+        eval(&inner)
     }
 
     // --- Protocol RX state machine ---
@@ -3230,6 +3279,9 @@ impl TcpSocket {
                                             (seg.seq, seg.flags, seg.opts, seg.data.clone());
                                         inner.retransmit_count += 1;
                                         inner.fast_retransmit_count += 1;
+                                        r20_core::perf::PERF
+                                            .tcp_retransmits
+                                            .fetch_add(1, Ordering::Relaxed);
                                         let tx = inner.make_segment(fseq, fflags, &fopts, &fdata);
                                         tx_batch.push(tx);
                                     }
@@ -3389,6 +3441,7 @@ impl TcpSocket {
                             if stack.in_rx_batch() && !immediate_ack && inner.unacked_rx_segs == 0 {
                                 inner.pending_ack = true;
                                 inner.unacked_rx_segs = 1;
+                                stack.tcp_table().note_pending_ack();
                             } else {
                                 let seq = inner.snd_nxt;
                                 let ack_opts = inner.build_sack_options();
@@ -3479,6 +3532,9 @@ impl TcpSocket {
                             let (fseq, fflags, fopts, fdata) =
                                 (front.seq, front.flags, front.opts, front.data.clone());
                             inner.retransmit_count += 1;
+                            r20_core::perf::PERF
+                                .tcp_retransmits
+                                .fetch_add(1, Ordering::Relaxed);
                             let tx = inner.make_segment(fseq, fflags, &fopts, &fdata);
                             tx_batch.push(tx);
                             inner.rto_deadline_ns = now_ns.saturating_add(rto_ns);

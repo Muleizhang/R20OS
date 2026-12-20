@@ -385,7 +385,7 @@ pub fn dir_lookup(core: &mut Ext4Core, dir_inode: &Ext4DiskInode, name: &str) ->
             if unwritten {
                 continue;
             }
-            let blk = core.read_block(phys)?;
+            let blk = core.read_block_shared(phys)?;
             if let Some(ino) = search_dir_block(&blk, name) {
                 return Ok(ino);
             }
@@ -407,13 +407,13 @@ fn dx_lookup_level(
     for &(_, blk_num) in &entries {
         if indirect_levels == 0 {
             if let Some((phys, false)) = lookup_block(core, dir_inode, blk_num)? {
-                let leaf = core.read_block(phys)?;
+                let leaf = core.read_block_shared(phys)?;
                 if let Some(ino) = search_dir_block(&leaf, name) {
                     return Ok(Some(ino));
                 }
             }
         } else if let Some((node_phys, false)) = lookup_block(core, dir_inode, blk_num)? {
-            let child_blk = core.read_block(node_phys)?;
+            let child_blk = core.read_block_shared(node_phys)?;
             if let Some(ino) = dx_lookup_level(
                 core,
                 dir_inode,
@@ -439,7 +439,7 @@ fn dir_lookup_htree(
         Some(p) => p,
         None => return Ok(None),
     };
-    let root_blk = core.read_block(root_phys)?;
+    let root_blk = core.read_block_shared(root_phys)?;
     if root_blk.len() < 40 {
         return Ok(None);
     }
@@ -471,7 +471,7 @@ pub fn dir_readdir(core: &mut Ext4Core, dir_inode: &Ext4DiskInode) -> SysResult<
             if unwritten {
                 continue;
             }
-            let blk = core.read_block(phys)?;
+            let blk = core.read_block_shared(phys)?;
             let mut off = 0usize;
             while off + 8 <= blk.len() {
                 if is_dir_tail(&blk, off) {

@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use r20_core::errno::{Errno, SysResult};
 use r20_core::net_iface::{ScmAncillary, ScmRights, SockType, SocketAddr, UCred};
-use r20_core::sync::{IrqSpinLock, LockRank, PollEvents};
+use r20_core::sync::{IrqSpinLock, LockRank, PollEvents, WaitQueue};
 use r20_core::vfs_iface::{FileMode, FileOps};
 
 use crate::socket::{
@@ -346,6 +346,16 @@ impl UnixSocket {
             .rx_gen
             .load(Ordering::Acquire)
             .wrapping_add(self.accept_gen.load(Ordering::Acquire))
+    }
+
+    pub fn subscribe_poll(&self, wq: &Arc<WaitQueue>) {
+        self.rx.rx_wait.subscribe(wq);
+        self.rx.tx_wait.subscribe(wq);
+        self.accept_wait.subscribe(wq);
+        let peer_opt = self.inner.lock().peer_rx.clone();
+        if let Some(peer_rx) = peer_opt {
+            peer_rx.tx_wait.subscribe(wq);
+        }
     }
 
     /// Create a connected full-duplex `AF_UNIX` socket pair (`SOCK_STREAM`, `SOCK_DGRAM`, or

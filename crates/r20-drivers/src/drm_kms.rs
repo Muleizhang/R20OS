@@ -33,7 +33,7 @@ use r20_core::vfs_iface::{makedev, FileMode, FileOps, KStat, OpenFlags};
 use crate::drm::{
     drm_ioc, install_drm_fd, DamageRect, DrmDevice, DrmEventVblank, DrmModeModeInfo,
     DrmSetClientCap, DumbBuffer, SoftwareDisplayBackend, DRM_CONNECTOR_ID, DRM_CRTC_ID,
-    DRM_ENCODER_ID, DRM_EVENT_FLIP_COMPLETE, DRM_EVENT_VBLANK, DRM_FORMAT_ABGR8888,
+    DRM_ENCODER_ID, DRM_EVENT_VBLANK, DRM_FORMAT_ABGR8888,
     DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DRM_IOCTL_DROP_MASTER,
     DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GET_CAP, DRM_IOCTL_MODE_ADDFB, DRM_IOCTL_MODE_ADDFB2,
     DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB, DRM_IOCTL_MODE_DIRTYFB,
@@ -41,8 +41,8 @@ use crate::drm::{
     DRM_IOCTL_MODE_GETFB, DRM_IOCTL_MODE_GETRESOURCES, DRM_IOCTL_MODE_MAP_DUMB,
     DRM_IOCTL_MODE_PAGE_FLIP, DRM_IOCTL_MODE_RMFB, DRM_IOCTL_MODE_SETCRTC,
     DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD, DRM_IOCTL_SET_CLIENT_CAP,
-    DRM_IOCTL_SET_MASTER, DRM_IOCTL_VERSION, DRM_MODE_PAGE_FLIP_EVENT, DRM_PLANE_ID, IOC_READ,
-    IOC_WRITE,
+    DRM_IOCTL_SET_MASTER, DRM_IOCTL_VERSION, DRM_MODE_PAGE_FLIP_ASYNC, DRM_MODE_PAGE_FLIP_EVENT,
+    DRM_PLANE_ID, IOC_READ, IOC_WRITE,
 };
 use crate::usercopy::{
     copy_from_user_bytes, copy_to_user_bytes, read_user_slice, read_user_struct, write_user_slice,
@@ -1892,8 +1892,12 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
     }
 
     // Reserve pending-flip slot, resolve swapchain-safe `FB_DAMAGE_CLIPS`, and snapshot target FB.
+    let is_async = (req.flags & DRM_MODE_PAGE_FLIP_ASYNC) != 0;
     let target_fb = {
         let mut st = dev.state.lock();
+        if let Some(now_ns) = DrmDevice::monotonic_now_ns() {
+            st.advance_scheduled_flips(now_ns);
+        }
         if want_event {
             let cli = st.client_mut(client_key);
             if cli.pending_flip {
@@ -1999,9 +2003,25 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
     };
 
     // Perform hardware VirtIO-GPU 2D scanout & batched damage flush outside `dev.state` lock.
+    r20_core::perf::PERF
+        .drm_atomic_commits
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let flush_res = match &target_fb {
-        Some((buf, _owned_res, res_id, fb_id, w, h, pitch, bpp, transfer_rect, flush_rect)) => dev
-            .scanout_and_flush_damage(
+        Some((buf, _owned_res, res_id, fb_id, w, h, pitch, bpp, transfer_rect, flush_rect)) => {
+            let is_full = match transfer_rect {
+                Some(r) => r.w >= *w && r.h >= *h,
+                None => false,
+            };
+            if is_full {
+                r20_core::perf::PERF
+                    .drm_full_flushes
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            } else {
+                r20_core::perf::PERF
+                    .drm_partial_flushes
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            dev.scanout_and_flush_damage(
                 buf,
                 *res_id,
                 *fb_id,
@@ -2011,7 +2031,8 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
                 *bpp,
                 *transfer_rect,
                 *flush_rect,
-            ),
+            )
+        }
         None => dev.disable_scanout(),
     };
 
@@ -2022,8 +2043,8 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
         return Err(e);
     }
 
-    // Commit staged state and emit monotonic vblank flip event if requested.
-    {
+    // Commit staged state and emit or 60 Hz VBlank-pace monotonic flip event if requested.
+    let wake_now = {
         let mut st = dev.state.lock();
         let mut committed_plane = staged_plane;
         // Linux DRM atomic semantics: `FB_DAMAGE_CLIPS` applies only to the current commit.
@@ -2037,27 +2058,13 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
             0
         };
         if want_event {
-            st.vblank_seq = st.vblank_seq.wrapping_add(1);
-            let seq = st.vblank_seq;
-            let (tv_sec, tv_usec) = DrmDevice::now_sec_usec();
-            let ev = DrmEventVblank {
-                kind: DRM_EVENT_FLIP_COMPLETE,
-                length: size_of::<DrmEventVblank>() as u32,
-                user_data: req.user_data,
-                tv_sec,
-                tv_usec,
-                sequence: seq,
-                crtc_id: DRM_CRTC_ID,
-            };
-            let cli = st.client_mut(client_key);
-            if cli.events.is_full() {
-                let _ = cli.events.pop();
-            }
-            let _ = cli.events.push(ev);
+            DrmDevice::emit_or_schedule_flip_locked(&mut st, client_key, req.user_data, is_async)
+        } else {
+            false
         }
-    }
+    };
 
-    if want_event {
+    if wake_now {
         dev.waitq.wake_all();
         r20_core::services::KernelServices::notify_io_event();
     }
@@ -2253,6 +2260,15 @@ impl FileOps for DrmClientFile {
         self.device.poll_events_for_client(self.client_key)
     }
 
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.device.waitq.subscribe(wq);
+        true
+    }
+
+    fn next_poll_deadline_ns(&self) -> Option<u64> {
+        self.device.next_flip_deadline_for_client(self.client_key)
+    }
+
     fn mmap_frame(&self, page_offset: u64) -> SysResult<FrameRef> {
         self.device.mmap_frame(page_offset)
     }
@@ -2320,6 +2336,16 @@ impl CharDevice for DrmCardCharDevice {
 
     fn poll(&self, events: PollEvents) -> PollEvents {
         self.device.poll(events)
+    }
+
+    fn subscribe_poll(&self, wq: &Arc<r20_core::sync::WaitQueue>) -> bool {
+        self.device.waitq.subscribe(wq);
+        true
+    }
+
+    fn next_poll_deadline_ns(&self) -> Option<u64> {
+        self.device
+            .next_flip_deadline_for_client(DrmDevice::current_process_client_key())
     }
 
     fn mmap_frame(&self, page_offset: u64) -> SysResult<FrameRef> {
@@ -2551,6 +2577,7 @@ pub fn open_drm_render() -> Arc<dyn FileOps> {
 
 #[cfg(test)]
 mod tests {
+    use crate::drm::DRM_EVENT_FLIP_COMPLETE;
     use super::*;
     use crate::drm::{
         DrmGetCap, DrmModeCardRes, DrmModeCreateDumb, DrmModeCrtc, DrmModeCrtcPageFlip,

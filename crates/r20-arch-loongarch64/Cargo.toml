@@ -1,0 +1,9 @@
+[package]
+name = "r20-arch-loongarch64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "R20 LoongArch64 architecture backend (DMW/PGD paging, 16550 UART, EIOINTC, IOCSR SMP, syscall)"
+
+[dependencies]
+r20-core = { path = "../r20-core" }

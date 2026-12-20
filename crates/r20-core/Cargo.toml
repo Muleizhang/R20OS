@@ -1,0 +1,8 @@
+[package]
+name = "r20-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core frozen types, synchronization primitives, HAL/subsystem traits, FDT/ELF parsers, and kernel service registry for R20"
+
+[dependencies]

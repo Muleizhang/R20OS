@@ -1,0 +1,9 @@
+[package]
+name = "r20-arch-x86_64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "R20 x86_64 architecture backend (boot, GDT/IDT, APIC, x86_64 4-level paging, SYSCALL/SYSRET, SMP)"
+
+[dependencies]
+r20-core = { path = "../r20-core" }

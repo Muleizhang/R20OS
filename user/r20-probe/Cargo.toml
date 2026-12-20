@@ -1,0 +1,16 @@
+[package]
+name = "r20-probe"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Standalone zero-libc pure-Rust 4-arch userspace smoke test and benchmark suite for R20"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.dev]
+panic = "abort"

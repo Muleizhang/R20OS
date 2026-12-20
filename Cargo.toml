@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/r20-core",
+    "crates/r20-mm",
+    "crates/r20-sched",
+    "crates/r20-vfs",
+    "crates/r20-drivers",
+    "crates/r20-net",
+    "crates/r20-abi",
+    "crates/r20-arch-x86_64",
+    "crates/r20-arch-aarch64",
+    "crates/r20-arch-riscv64",
+    "crates/r20-arch-loongarch64",
+    "crates/r20-kernel",
+]
+exclude = ["user/r20-probe", "user/r20-wayland"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = "thin"

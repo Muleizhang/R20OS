@@ -1,0 +1,25 @@
+# Override parent r20/.cargo/config.toml kernel rustflags for userspace static ELF64 binaries.
+# User executables link at VA 0x00400000 via build.rs (`-T user.ld`) across all 4 architectures.
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "target-feature=-sse,-sse2",
+]
+
+[target.aarch64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=static",
+]
+
+[target.riscv64gc-unknown-none-elf]
+rustflags = [
+    "-C", "code-model=medium",
+    "-C", "relocation-model=static",
+]
+
+[target.loongarch64-unknown-none]
+rustflags = [
+    "-C", "code-model=medium",
+    "-C", "relocation-model=static",
+]

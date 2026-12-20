@@ -1,0 +1,9 @@
+[package]
+name = "r20-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "R20 networking stack: AF_UNIX with SCM_RIGHTS, loopback, Ethernet/ARP/IPv4/ICMP/UDP/TCP"
+
+[dependencies]
+r20-core = { path = "../r20-core" }

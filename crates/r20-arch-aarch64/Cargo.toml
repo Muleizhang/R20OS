@@ -1,0 +1,9 @@
+[package]
+name = "r20-arch-aarch64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "R20 AArch64 architecture backend (EL1 boot, PL011, GICv2/v3, 4-level paging, SVC, PSCI SMP)"
+
+[dependencies]
+r20-core = { path = "../r20-core" }

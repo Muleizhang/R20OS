@@ -1,0 +1,26 @@
+# Override parent r20/.cargo/config.toml kernel rustflags for position-independent
+# dynamically-linked PIE ELF64 guest (/bin/r20-dyn-hello) across all 4 architectures.
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=pie",
+    "-C", "code-model=small",
+    "-C", "target-feature=-sse,-sse2",
+]
+
+[target.aarch64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=pie",
+]
+
+[target.riscv64gc-unknown-none-elf]
+rustflags = [
+    "-C", "code-model=medium",
+    "-C", "relocation-model=pie",
+]
+
+[target.loongarch64-unknown-none]
+rustflags = [
+    "-C", "code-model=medium",
+    "-C", "relocation-model=pie",
+]

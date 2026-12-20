@@ -1,0 +1,9 @@
+[package]
+name = "r20-drivers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "R20 PCIe ECAM, VirtIO MMIO/PCI transports, virtio-blk/net/gpu/input, console, and RTC drivers"
+
+[dependencies]
+r20-core = { path = "../r20-core" }

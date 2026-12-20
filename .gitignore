@@ -1,0 +1,10 @@
+/target/
+/build/
+**/target/
+__pycache__/
+*.py[cod]
+*.img
+*.cpio
+*.elf
+*.bin
+*.log

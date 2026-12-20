@@ -1,0 +1,30 @@
+[package]
+name = "r20-wayland"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Standalone zero-libc pure-Rust 4-arch Wayland wire-protocol compositor and client for R20"
+
+[workspace]
+
+[lib]
+name = "r20_wayland"
+path = "src/lib.rs"
+
+[[bin]]
+name = "r20-wl-compositor"
+path = "src/bin/compositor.rs"
+
+[[bin]]
+name = "r20-wl-client"
+path = "src/bin/client.rs"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.dev]
+panic = "abort"

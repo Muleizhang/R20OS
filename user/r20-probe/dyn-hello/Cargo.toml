@@ -1,0 +1,16 @@
+[package]
+name = "r20-dyn-hello"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Standalone zero-libc 4-arch PIE dynamic ELF guest requesting PT_INTERP /lib/r20-ld.so"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = false
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.dev]
+panic = "abort"

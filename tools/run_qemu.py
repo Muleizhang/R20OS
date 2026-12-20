@@ -56,6 +56,17 @@ def probe_display_backends(qemu_bin: str) -> set[str]:
     return backends
 
 
+def host_has_dri_gl() -> bool:
+    """Return True when the host exposes an accessible DRI render node for QEMU GTK OpenGL."""
+    try:
+        for entry in os.listdir("/dev/dri"):
+            if entry.startswith("renderD") and os.access(f"/dev/dri/{entry}", os.R_OK | os.W_OK):
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def resolve_display_args(qemu_bin: str, requested: str) -> tuple[list[str], str]:
     """Return (qemu_display_args, human_label) for --mode gui."""
     req = requested.strip().lower()
@@ -67,16 +78,18 @@ def resolve_display_args(qemu_bin: str, requested: str) -> tuple[list[str], str]
 
     avail = probe_display_backends(qemu_bin)
     if req != "auto":
-        if avail and req not in avail:
+        base_backend = req.split(",", 1)[0]
+        if avail and base_backend not in avail:
             print(
-                f"WARNING: display backend '{req}' not listed in `{qemu_bin} -display help` "
+                f"WARNING: display backend '{base_backend}' not listed in `{qemu_bin} -display help` "
                 f"(available: {', '.join(sorted(avail))})",
                 file=sys.stderr,
             )
         return (["-display", req], req)
 
-    # Auto-detect: prefer native GUI window when DISPLAY/WAYLAND_DISPLAY (or macOS) is set,
-    # otherwise fall back cleanly to headless VNC :0.
+    # Auto-detect: prefer OpenGL-accelerated GTK window when DISPLAY/WAYLAND_DISPLAY (or macOS) is set
+    # so HiDPI/4K scaling runs on host GPU instead of blocking QEMU's main loop in CPU Cairo software
+    # scaling. Falls back cleanly to Cairo GTK, SDL, Cocoa, or headless VNC :0.
     has_gui_env = bool(
         os.environ.get("DISPLAY")
         or os.environ.get("WAYLAND_DISPLAY")
@@ -86,6 +99,11 @@ def resolve_display_args(qemu_bin: str, requested: str) -> tuple[list[str], str]
         for cand in ("gtk", "sdl", "cocoa"):
             if cand in avail:
                 if cand == "gtk":
+                    if host_has_dri_gl():
+                        return (
+                            ["-display", "gtk,gl=on,zoom-to-fit=on"],
+                            "gtk,gl=on,zoom-to-fit=on (auto)",
+                        )
                     return (["-display", "gtk,zoom-to-fit=on"], "gtk,zoom-to-fit=on (auto)")
                 return (["-display", cand], f"{cand} (auto)")
     return (["-display", "none", "-vnc", ":0"], "vnc (:0, headless auto-fallback)")

@@ -904,9 +904,11 @@ fn test_virtio_net_multi_queue_ctrlq_csum_tx_rx_napi() {
 #[derive(Default)]
 struct MockGpuState {
     commands: Vec<u32>,
+    cursor_commands: Vec<(u32, u32, u32, u32, u32)>, // (kind, res_id, x, y, hot_x)
     resources: BTreeMap<u32, (u32, u32)>,
     attached: BTreeMap<u32, usize>,
     active_scanout: u32,
+    set_scanout_calls: usize,
     flushes: usize,
     unrefs: Vec<u32>,
 }
@@ -917,6 +919,24 @@ fn make_mock_gpu_transport(w: u32, h: u32) -> (Arc<MockVirtioTransport>, Arc<Irq
     let st_cb = state.clone();
 
     transport.set_notify_handler(Box::new(move |qidx, q, _cfg| {
+        if qidx == 1 {
+            // cursorq: single readable VirtioGpuUpdateCursor descriptor, no response.
+            while let Some(head) = q.pop_avail() {
+                let chain = q.read_chain(head);
+                let req = unsafe {
+                    core::ptr::read_volatile(chain[0].addr as *const crate::virtio::gpu::VirtioGpuUpdateCursor)
+                };
+                st_cb.lock().cursor_commands.push((
+                    req.hdr.kind,
+                    req.resource_id,
+                    req.pos.x,
+                    req.pos.y,
+                    req.hot_x,
+                ));
+                q.push_used(head, 0);
+            }
+            return;
+        }
         if qidx != 0 {
             return;
         }
@@ -982,6 +1002,7 @@ fn make_mock_gpu_transport(w: u32, h: u32) -> (Arc<MockVirtioTransport>, Arc<Irq
                         core::ptr::read_volatile(chain[0].addr as *const VirtioGpuSetScanout)
                     };
                     st.active_scanout = req.resource_id;
+                    st.set_scanout_calls += 1;
                     unsafe {
                         core::ptr::write_volatile(
                             resp_desc.addr as *mut VirtioGpuCtrlHdr,
@@ -2497,4 +2518,256 @@ fn test_pty_tiocgptpeer_termios2_tcflsh_tiocgsid_32k_backpressure_and_hooks() {
     // Cleanup installed peer FD.
     drop(slave);
     mock_fd_close(peer_fd).expect("close peer fd");
+}
+
+#[test]
+fn test_virtio_gpu_persistent_scanout_zero_churn_and_cursorq() {
+    use crate::drm_kms::{
+        DrmModeAtomic, DrmModeCreateBlob, DrmModeRect, DRM_CLIENT_CAP_ATOMIC,
+        DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, DRM_IOCTL_MODE_ATOMIC,
+        DRM_IOCTL_MODE_CREATEPROPBLOB, DRM_MODE_ATOMIC_NONBLOCK, PROP_PLANE_CRTC_H,
+        PROP_PLANE_CRTC_ID, PROP_PLANE_CRTC_W, PROP_PLANE_CRTC_X, PROP_PLANE_CRTC_Y,
+        PROP_PLANE_FB_DAMAGE_CLIPS, PROP_PLANE_FB_ID, PROP_PLANE_HOTSPOT_X,
+        PROP_PLANE_HOTSPOT_Y, PROP_PLANE_SRC_H, PROP_PLANE_SRC_W,
+    };
+    use crate::virtio::gpu::{VIRTIO_GPU_CMD_MOVE_CURSOR, VIRTIO_GPU_CMD_UPDATE_CURSOR};
+
+    let (gpu_t, gpu_st) = make_mock_gpu_transport(256, 128);
+    let gpu = Arc::new(VirtioGpu::new("virtio-gpu-fast", gpu_t).expect("gpu init"));
+    let drm = Arc::new(DrmDevice::new(0, gpu.clone()));
+    let cli = drm.open_client(OpenFlags::O_RDWR);
+
+    for cap in [DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT] {
+        let sc = DrmSetClientCap {
+            capability: cap,
+            value: 1,
+        };
+        cli.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &sc as *const _ as usize)
+            .expect("SET_CLIENT_CAP");
+    }
+
+    // Create two full-screen 256x128 XR24 swapchain FBs.
+    let make_fb = |fill: u32| -> u32 {
+        let mut dumb = DrmModeCreateDumb {
+            width: 256,
+            height: 128,
+            bpp: 32,
+            ..Default::default()
+        };
+        cli.ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb as *mut _ as usize)
+            .expect("CREATE_DUMB");
+        let buf = drm.get_dumb_buffer(dumb.handle).unwrap();
+        let px = fill.to_le_bytes();
+        for off in (0..256 * 128 * 4).step_by(4) {
+            buf.write_bytes(off, &px);
+        }
+        let mut fb2 = DrmModeFbCmd2 {
+            width: 256,
+            height: 128,
+            pixel_format: DRM_FORMAT_XRGB8888,
+            handles: [dumb.handle, 0, 0, 0],
+            pitches: [dumb.pitch, 0, 0, 0],
+            ..Default::default()
+        };
+        cli.ioctl(DRM_IOCTL_MODE_ADDFB2, &mut fb2 as *mut _ as usize)
+            .expect("ADDFB2");
+        fb2.fb_id
+    };
+    let fb_a = make_fb(0x0011_2233);
+    let fb_b = make_fb(0x0044_5566);
+
+    // Damage clip covering just a 32x32 rectangle.
+    let clip = [DrmModeRect {
+        x1: 16,
+        y1: 16,
+        x2: 48,
+        y2: 48,
+    }];
+    let mut cblob = DrmModeCreateBlob {
+        data: clip.as_ptr() as u64,
+        length: size_of::<DrmModeRect>() as u32,
+        blob_id: 0,
+    };
+    cli.ioctl(
+        DRM_IOCTL_MODE_CREATEPROPBLOB,
+        &mut cblob as *mut _ as usize,
+    )
+    .expect("CREATEPROPBLOB");
+
+    let init_set_scanouts = gpu_st.lock().set_scanout_calls;
+    let commit_primary = |fb_id: u32, dmg_blob: u32| {
+        let objs = [DRM_PLANE_ID];
+        let counts = [3u32];
+        let props = [
+            PROP_PLANE_FB_ID,
+            PROP_PLANE_CRTC_ID,
+            PROP_PLANE_FB_DAMAGE_CLIPS,
+        ];
+        let vals = [fb_id as u64, DRM_CRTC_ID as u64, dmg_blob as u64];
+        let req = DrmModeAtomic {
+            flags: DRM_MODE_ATOMIC_NONBLOCK,
+            count_objs: 1,
+            objs_ptr: objs.as_ptr() as u64,
+            count_props_ptr: counts.as_ptr() as u64,
+            props_ptr: props.as_ptr() as u64,
+            prop_values_ptr: vals.as_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        cli.ioctl(DRM_IOCTL_MODE_ATOMIC, &req as *const _ as usize)
+            .expect("atomic primary");
+    };
+
+    // Flip 6 times alternating FB A <-> FB B: persistent scanout must issue SET_SCANOUT ONLY ONCE!
+    for i in 0..6 {
+        commit_primary(if i % 2 == 0 { fb_a } else { fb_b }, cblob.blob_id);
+    }
+    assert_eq!(
+        gpu_st.lock().set_scanout_calls - init_set_scanouts,
+        1,
+        "persistent scanout must not churn SET_SCANOUT on alternating swapchain FBs"
+    );
+    assert_eq!(gpu_st.lock().active_scanout, 1);
+
+    // Verify exact pixel blit inside primary_fb: (0,0) has fb_a from initial full bind,
+    // while (20,20) inside the damage clip has fb_b from the final partial flip!
+    let (fb_ptr, _fb_sz) = gpu.fb_ptr().expect("contiguous 256x128 primary_fb");
+    let px_0_0 = unsafe { *(fb_ptr as *const u32) };
+    let px_20_20 = unsafe { *(fb_ptr.add((20 * 256 + 20) * 4) as *const u32) };
+    assert_eq!(px_0_0, 0x0011_2233);
+    assert_eq!(px_20_20, 0x0044_5566);
+
+    // Flip with FB_DAMAGE_CLIPS == 0 on an identical buffer: u64 diff-blit must detect 0 changed
+    // pixels and skip VirtIO-GPU flush completely!
+    let fb_clone = make_fb(0x0011_2233);
+    // Sync primary_fb to fb_clone first via a full-screen damage clip, then flip fb_clone with dmg=0.
+    let full_clip = [DrmModeRect {
+        x1: 0,
+        y1: 0,
+        x2: 256,
+        y2: 128,
+    }];
+    let mut fblob = DrmModeCreateBlob {
+        data: full_clip.as_ptr() as u64,
+        length: size_of::<DrmModeRect>() as u32,
+        blob_id: 0,
+    };
+    cli.ioctl(DRM_IOCTL_MODE_CREATEPROPBLOB, &mut fblob as *mut _ as usize)
+        .expect("full clip blob");
+    commit_primary(fb_clone, fblob.blob_id);
+    let flushes_after_sync = gpu_st.lock().flushes;
+    commit_primary(fb_clone, 0);
+    assert_eq!(
+        gpu_st.lock().flushes,
+        flushes_after_sync,
+        "identical FB with FB_DAMAGE_CLIPS=0 must skip host VirtIO-GPU flush"
+    );
+
+    // Modify 1 pixel in fb_clone and flip with dmg=0: u64 diff-blit must detect and flush it!
+    let fb_clone_buf = {
+        let st_card = drm.state.lock();
+        st_card.fbs.get(&fb_clone).unwrap().buffer.clone()
+    };
+    fb_clone_buf.write_bytes((50 * 256 + 60) * 4, &0x00AA_BBCCu32.to_le_bytes());
+    commit_primary(fb_clone, 0);
+    assert_eq!(gpu_st.lock().flushes, flushes_after_sync + 1);
+    let px_60_50 = unsafe { *(fb_ptr.add((50 * 256 + 60) * 4) as *const u32) };
+    assert_eq!(px_60_50, 0x00AA_BBCC);
+
+    // Hardware cursor plane on VirtIO-GPU cursorq: first commit sends UPDATE_CURSOR,
+    // second commit with identical pixels sends MOVE_CURSOR with zero ctrlq flushes!
+    let mut cdumb = DrmModeCreateDumb {
+        width: 64,
+        height: 64,
+        bpp: 32,
+        ..Default::default()
+    };
+    cli.ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut cdumb as *mut _ as usize)
+        .expect("cursor dumb");
+    drm.get_dumb_buffer(cdumb.handle)
+        .unwrap()
+        .write_bytes(0, &0xFFFF_FFFFu32.to_le_bytes());
+    let mut cfb = DrmModeFbCmd2 {
+        width: 64,
+        height: 64,
+        pixel_format: DRM_FORMAT_ARGB8888,
+        handles: [cdumb.handle, 0, 0, 0],
+        pitches: [cdumb.pitch, 0, 0, 0],
+        ..Default::default()
+    };
+    cli.ioctl(DRM_IOCTL_MODE_ADDFB2, &mut cfb as *mut _ as usize)
+        .expect("cursor fb");
+
+    let flushes_before_cursor = gpu_st.lock().flushes;
+    let c_objs = [crate::drm::DRM_CURSOR_PLANE_ID];
+    let c_counts = [10u32];
+    let c_props = [
+        PROP_PLANE_FB_ID,
+        PROP_PLANE_CRTC_ID,
+        PROP_PLANE_SRC_W,
+        PROP_PLANE_SRC_H,
+        PROP_PLANE_CRTC_X,
+        PROP_PLANE_CRTC_Y,
+        PROP_PLANE_CRTC_W,
+        PROP_PLANE_CRTC_H,
+        PROP_PLANE_HOTSPOT_X,
+        PROP_PLANE_HOTSPOT_Y,
+    ];
+    let c_vals1 = [
+        cfb.fb_id as u64,
+        DRM_CRTC_ID as u64,
+        64u64 << 16,
+        64u64 << 16,
+        50u64,
+        60u64,
+        64u64,
+        64u64,
+        3u64,
+        5u64,
+    ];
+    let req1 = DrmModeAtomic {
+        flags: DRM_MODE_ATOMIC_NONBLOCK,
+        count_objs: 1,
+        objs_ptr: c_objs.as_ptr() as u64,
+        count_props_ptr: c_counts.as_ptr() as u64,
+        props_ptr: c_props.as_ptr() as u64,
+        prop_values_ptr: c_vals1.as_ptr() as u64,
+        reserved: 0,
+        user_data: 0,
+    };
+    cli.ioctl(DRM_IOCTL_MODE_ATOMIC, &req1 as *const _ as usize)
+        .expect("cursor show");
+
+    let c_vals2 = [
+        cfb.fb_id as u64,
+        DRM_CRTC_ID as u64,
+        64u64 << 16,
+        64u64 << 16,
+        120u64,
+        140u64,
+        64u64,
+        64u64,
+        3u64,
+        5u64,
+    ];
+    let req2 = DrmModeAtomic {
+        flags: DRM_MODE_ATOMIC_NONBLOCK,
+        count_objs: 1,
+        objs_ptr: c_objs.as_ptr() as u64,
+        count_props_ptr: c_counts.as_ptr() as u64,
+        props_ptr: c_props.as_ptr() as u64,
+        prop_values_ptr: c_vals2.as_ptr() as u64,
+        reserved: 0,
+        user_data: 0,
+    };
+    cli.ioctl(DRM_IOCTL_MODE_ATOMIC, &req2 as *const _ as usize)
+        .expect("cursor move");
+
+    let st = gpu_st.lock();
+    assert_eq!(st.flushes, flushes_before_cursor, "cursor moves must not flush scanout");
+    assert_eq!(st.cursor_commands.len(), 2);
+    assert_eq!(st.cursor_commands[0].0, VIRTIO_GPU_CMD_UPDATE_CURSOR);
+    assert_eq!((st.cursor_commands[0].2, st.cursor_commands[0].3, st.cursor_commands[0].4), (50, 60, 3));
+    assert_eq!(st.cursor_commands[1].0, VIRTIO_GPU_CMD_MOVE_CURSOR);
+    assert_eq!((st.cursor_commands[1].2, st.cursor_commands[1].3, st.cursor_commands[1].4), (120, 140, 3));
 }

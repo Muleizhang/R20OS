@@ -33,13 +33,13 @@ use r20_core::vfs_iface::{makedev, FileMode, FileOps, KStat, OpenFlags};
 use crate::drm::{
     drm_ioc, install_drm_fd, DamageRect, DrmDevice, DrmEventVblank, DrmModeModeInfo,
     DrmSetClientCap, DumbBuffer, SoftwareDisplayBackend, DRM_CONNECTOR_ID, DRM_CRTC_ID,
-    DRM_ENCODER_ID, DRM_EVENT_VBLANK, DRM_FORMAT_ABGR8888,
+    DRM_CURSOR_PLANE_ID, DRM_ENCODER_ID, DRM_EVENT_VBLANK, DRM_FORMAT_ABGR8888,
     DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DRM_IOCTL_DROP_MASTER,
     DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_GET_CAP, DRM_IOCTL_MODE_ADDFB, DRM_IOCTL_MODE_ADDFB2,
     DRM_IOCTL_MODE_CREATE_DUMB, DRM_IOCTL_MODE_DESTROY_DUMB, DRM_IOCTL_MODE_DIRTYFB,
     DRM_IOCTL_MODE_GETCONNECTOR, DRM_IOCTL_MODE_GETCRTC, DRM_IOCTL_MODE_GETENCODER,
     DRM_IOCTL_MODE_GETFB, DRM_IOCTL_MODE_GETRESOURCES, DRM_IOCTL_MODE_MAP_DUMB,
-    DRM_IOCTL_MODE_PAGE_FLIP, DRM_IOCTL_MODE_RMFB, DRM_IOCTL_MODE_SETCRTC,
+    DRM_IOCTL_MODE_PAGE_FLIP, DRM_IOCTL_MODE_RMFB, DRM_IOCTL_MODE_CLOSEFB, DRM_IOCTL_MODE_SETCRTC,
     DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_IOCTL_PRIME_HANDLE_TO_FD, DRM_IOCTL_SET_CLIENT_CAP,
     DRM_IOCTL_SET_MASTER, DRM_IOCTL_VERSION, DRM_MODE_PAGE_FLIP_ASYNC, DRM_MODE_PAGE_FLIP_EVENT,
     DRM_PLANE_ID, IOC_READ, IOC_WRITE,
@@ -126,6 +126,7 @@ pub const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 pub const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
 pub const DRM_CLIENT_CAP_ASPECT_RATIO: u64 = 4;
 pub const DRM_CLIENT_CAP_WRITEBACK_CONNECTORS: u64 = 5;
+pub const DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT: u64 = 6;
 
 pub const DRM_MODE_OBJECT_ANY: u32 = 0;
 pub const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
@@ -186,7 +187,10 @@ pub const PLANE_FORMATS: [u32; 4] = [
     DRM_FORMAT_ABGR8888,
 ];
 
-/// Static KMS property IDs (disjoint from KMS object IDs 1..4 and FB IDs 100+).
+/// Supported hardware cursor plane pixel formats (`AR24` = 32bpp premultiplied alpha BGRA).
+pub const CURSOR_PLANE_FORMATS: [u32; 1] = [DRM_FORMAT_ARGB8888];
+
+/// Static KMS property IDs (disjoint from KMS object IDs 1..5 and FB IDs 100+).
 pub const PROP_PLANE_TYPE: u32 = 10;
 pub const PROP_PLANE_FB_ID: u32 = 11;
 pub const PROP_PLANE_CRTC_ID: u32 = 12;
@@ -201,6 +205,8 @@ pub const PROP_PLANE_CRTC_H: u32 = 20;
 pub const PROP_PLANE_IN_FORMATS: u32 = 21;
 pub const PROP_PLANE_IN_FENCE_FD: u32 = 22;
 pub const PROP_PLANE_FB_DAMAGE_CLIPS: u32 = 23;
+pub const PROP_PLANE_HOTSPOT_X: u32 = 24;
+pub const PROP_PLANE_HOTSPOT_Y: u32 = 25;
 
 pub const PROP_CONN_EDID: u32 = 30;
 pub const PROP_CONN_DPMS: u32 = 31;
@@ -214,6 +220,7 @@ pub const PROP_CRTC_OUT_FENCE_PTR: u32 = 42;
 pub const BLOB_EDID_ID: u32 = 50;
 pub const BLOB_IN_FORMATS_ID: u32 = 51;
 pub const BLOB_DEFAULT_MODE_ID: u32 = 52;
+pub const BLOB_CURSOR_FORMATS_ID: u32 = 53;
 
 /// Linux DRM major number (`226`) and renderD128 base minor (`128`).
 pub const DRM_MAJOR: u32 = 226;
@@ -677,6 +684,45 @@ pub fn build_in_formats_blob() -> Vec<u8> {
     out
 }
 
+/// Build a valid DRM `IN_FORMATS` blob for the cursor plane (`AR24` + `DRM_FORMAT_MOD_LINEAR`),
+/// 8-byte aligning `modifiers_offset` per Linux `create_in_format_blob`.
+pub fn build_cursor_in_formats_blob() -> Vec<u8> {
+    let raw_fmt_end = size_of::<DrmFormatModifierBlob>() + CURSOR_PLANE_FORMATS.len() * size_of::<u32>();
+    let modifiers_offset = (raw_fmt_end + 7) & !7;
+    let hdr = DrmFormatModifierBlob {
+        version: FORMAT_BLOB_CURRENT,
+        flags: 0,
+        count_formats: CURSOR_PLANE_FORMATS.len() as u32,
+        formats_offset: size_of::<DrmFormatModifierBlob>() as u32,
+        count_modifiers: 1,
+        modifiers_offset: modifiers_offset as u32,
+    };
+    let modifier = DrmFormatModifier {
+        formats: (1u64 << CURSOR_PLANE_FORMATS.len()) - 1,
+        offset: 0,
+        pad: 0,
+        modifier: DRM_FORMAT_MOD_LINEAR,
+    };
+    let mut out = Vec::with_capacity(modifiers_offset + size_of::<DrmFormatModifier>());
+    unsafe {
+        out.extend_from_slice(core::slice::from_raw_parts(
+            &hdr as *const DrmFormatModifierBlob as *const u8,
+            size_of::<DrmFormatModifierBlob>(),
+        ));
+        for fmt in CURSOR_PLANE_FORMATS {
+            out.extend_from_slice(&fmt.to_le_bytes());
+        }
+        while out.len() < modifiers_offset {
+            out.push(0);
+        }
+        out.extend_from_slice(core::slice::from_raw_parts(
+            &modifier as *const DrmFormatModifier as *const u8,
+            size_of::<DrmFormatModifier>(),
+        ));
+    }
+    out
+}
+
 /// Build a 68-byte `drm_mode_modeinfo` property blob for `(width, height) @ 60Hz`.
 pub fn build_mode_blob(width: u32, height: u32) -> [u8; 68] {
     let mode = DrmModeModeInfo::standard_60hz(width, height);
@@ -756,6 +802,7 @@ pub struct ClientCaps {
     pub atomic: bool,
     pub aspect_ratio: bool,
     pub writeback_connectors: bool,
+    pub cursor_plane_hotspot: bool,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -771,6 +818,8 @@ pub(crate) struct PlaneState {
     pub crtc_w: u64,
     pub crtc_h: u64,
     pub fb_damage_clips: u32,
+    pub hotspot_x: i32,
+    pub hotspot_y: i32,
 }
 
 impl PlaneState {
@@ -787,6 +836,26 @@ impl PlaneState {
             crtc_w: width as u64,
             crtc_h: height as u64,
             fb_damage_clips: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        }
+    }
+
+    fn new_cursor() -> Self {
+        Self {
+            fb_id: 0,
+            crtc_id: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            crtc_x: 0,
+            crtc_y: 0,
+            crtc_w: 0,
+            crtc_h: 0,
+            fb_damage_clips: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
         }
     }
 }
@@ -844,6 +913,7 @@ pub(crate) struct DrmLeaseEntry {
 
 pub(crate) struct DrmKmsState {
     pub plane: PlaneState,
+    pub cursor_plane: PlaneState,
     pub crtc: CrtcPropsState,
     pub connector: ConnectorPropsState,
     pub cursor: CursorState,
@@ -859,6 +929,7 @@ impl DrmKmsState {
     pub(crate) fn new(width: u32, height: u32) -> Self {
         Self {
             plane: PlaneState::new(width, height),
+            cursor_plane: PlaneState::new_cursor(),
             crtc: CrtcPropsState::new(width, height),
             connector: ConnectorPropsState::new(),
             cursor: CursorState::default(),
@@ -879,6 +950,12 @@ impl DrmKmsState {
                     + PLANE_FORMATS.len() * size_of::<u32>()
                     + size_of::<DrmFormatModifier>(),
             ),
+            BLOB_CURSOR_FORMATS_ID => {
+                let raw_fmt_end =
+                    size_of::<DrmFormatModifierBlob>() + CURSOR_PLANE_FORMATS.len() * size_of::<u32>();
+                let mods_off = (raw_fmt_end + 7) & !7;
+                Some(mods_off + size_of::<DrmFormatModifier>())
+            }
             BLOB_DEFAULT_MODE_ID => Some(size_of::<DrmModeModeInfo>()),
             id => self.user_blobs.get(&id).map(|b| b.len()),
         }
@@ -888,6 +965,7 @@ impl DrmKmsState {
         match blob_id {
             BLOB_EDID_ID => Some(build_edid_1_3(width, height).to_vec()),
             BLOB_IN_FORMATS_ID => Some(build_in_formats_blob()),
+            BLOB_CURSOR_FORMATS_ID => Some(build_cursor_in_formats_blob()),
             BLOB_DEFAULT_MODE_ID => Some(build_mode_blob(width, height).to_vec()),
             id => self.user_blobs.get(&id).cloned(),
         }
@@ -1038,6 +1116,18 @@ fn prop_spec(prop_id: u32) -> Option<PropSpec> {
             values: &[],
             enums: &[],
         }),
+        PROP_PLANE_HOTSPOT_X => Some(PropSpec {
+            name: "HOTSPOT_X",
+            flags: DRM_MODE_PROP_SIGNED_RANGE | DRM_MODE_PROP_ATOMIC,
+            values: RANGE_I32_VALS,
+            enums: &[],
+        }),
+        PROP_PLANE_HOTSPOT_Y => Some(PropSpec {
+            name: "HOTSPOT_Y",
+            flags: DRM_MODE_PROP_SIGNED_RANGE | DRM_MODE_PROP_ATOMIC,
+            values: RANGE_I32_VALS,
+            enums: &[],
+        }),
         PROP_CONN_EDID => Some(PropSpec {
             name: "EDID",
             flags: DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
@@ -1160,6 +1250,48 @@ fn object_props_snapshot(
                 ],
             ))
         }
+        DRM_CURSOR_PLANE_ID => {
+            if obj_type != DRM_MODE_OBJECT_ANY && obj_type != DRM_MODE_OBJECT_PLANE {
+                return Err(Errno::ENOENT);
+            }
+            let p = st.kms.cursor_plane;
+            Ok((
+                vec![
+                    PROP_PLANE_TYPE,
+                    PROP_PLANE_FB_ID,
+                    PROP_PLANE_CRTC_ID,
+                    PROP_PLANE_SRC_X,
+                    PROP_PLANE_SRC_Y,
+                    PROP_PLANE_SRC_W,
+                    PROP_PLANE_SRC_H,
+                    PROP_PLANE_CRTC_X,
+                    PROP_PLANE_CRTC_Y,
+                    PROP_PLANE_CRTC_W,
+                    PROP_PLANE_CRTC_H,
+                    PROP_PLANE_IN_FORMATS,
+                    PROP_PLANE_IN_FENCE_FD,
+                    PROP_PLANE_HOTSPOT_X,
+                    PROP_PLANE_HOTSPOT_Y,
+                ],
+                vec![
+                    DRM_PLANE_TYPE_CURSOR,
+                    p.fb_id as u64,
+                    p.crtc_id as u64,
+                    p.src_x,
+                    p.src_y,
+                    p.src_w,
+                    p.src_h,
+                    p.crtc_x as u64,
+                    p.crtc_y as u64,
+                    p.crtc_w,
+                    p.crtc_h,
+                    BLOB_CURSOR_FORMATS_ID as u64,
+                    (-1i64) as u64,
+                    (p.hotspot_x as i64) as u64,
+                    (p.hotspot_y as i64) as u64,
+                ],
+            ))
+        }
         _ => Err(Errno::ENOENT),
     }
 }
@@ -1182,7 +1314,9 @@ pub(crate) fn dispatch_kms_ioctl(
         DRM_IOCTL_WAIT_VBLANK => Some(handle_wait_vblank(dev, client_key, arg)),
         DRM_IOCTL_MODE_CURSOR => Some(handle_cursor(dev, arg)),
         DRM_IOCTL_MODE_CURSOR2 => Some(handle_cursor2(dev, arg)),
-        DRM_IOCTL_MODE_GETPLANERESOURCES => Some(handle_get_plane_resources(dev, arg)),
+        DRM_IOCTL_MODE_GETPLANERESOURCES => {
+            Some(handle_get_plane_resources(dev, client_key, arg))
+        }
         DRM_IOCTL_MODE_GETPLANE => Some(handle_get_plane(dev, arg)),
         DRM_IOCTL_MODE_SETPLANE => Some(handle_set_plane(dev, arg)),
         DRM_IOCTL_MODE_OBJ_GETPROPERTIES => Some(handle_obj_get_properties(dev, arg)),
@@ -1221,6 +1355,7 @@ fn handle_set_client_cap(dev: &DrmDevice, client_key: u64, arg: usize) -> SysRes
         }
         DRM_CLIENT_CAP_ASPECT_RATIO => caps.aspect_ratio = enabled,
         DRM_CLIENT_CAP_WRITEBACK_CONNECTORS => caps.writeback_connectors = enabled,
+        DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT => caps.cursor_plane_hotspot = enabled,
         _ => return Err(Errno::EINVAL),
     }
     Ok(0)
@@ -1335,21 +1470,60 @@ fn handle_auth_magic(dev: &DrmDevice, arg: usize) -> SysResult<usize> {
     }
 }
 
+fn sync_legacy_cursor_to_backend(
+    dev: &DrmDevice,
+    bo_changed: bool,
+    cur: CursorState,
+    buf: Option<Arc<DumbBuffer>>,
+) {
+    if bo_changed {
+        if let Some(b) = buf {
+            let w = if cur.width > 0 { cur.width } else { b.width };
+            let h = if cur.height > 0 { cur.height } else { b.height };
+            let _ = dev.backend.update_cursor_2d(
+                0,
+                cur.x,
+                cur.y,
+                cur.hot_x,
+                cur.hot_y,
+                Some((&b.pages, w, h, b.pitch)),
+            );
+        } else {
+            let _ = dev.backend.update_cursor_2d(0, 0, 0, 0, 0, None);
+        }
+    } else if cur.handle != 0 {
+        let _ = dev
+            .backend
+            .move_cursor_2d(0, cur.x, cur.y, cur.hot_x, cur.hot_y);
+    }
+}
+
 fn handle_cursor(dev: &DrmDevice, arg: usize) -> SysResult<usize> {
     let req: DrmModeCursor = read_user_struct(arg)?;
     if req.crtc_id != DRM_CRTC_ID {
         return Err(Errno::ENOENT);
     }
-    let mut st = dev.state.lock();
-    if (req.flags & DRM_MODE_CURSOR_BO) != 0 {
-        st.kms.cursor.handle = req.handle;
-        st.kms.cursor.width = req.width;
-        st.kms.cursor.height = req.height;
-    }
-    if (req.flags & DRM_MODE_CURSOR_MOVE) != 0 {
-        st.kms.cursor.x = req.x;
-        st.kms.cursor.y = req.y;
-    }
+    let bo_changed = (req.flags & DRM_MODE_CURSOR_BO) != 0;
+    let (cur, buf) = {
+        let mut st = dev.state.lock();
+        if bo_changed {
+            st.kms.cursor.handle = req.handle;
+            st.kms.cursor.width = req.width;
+            st.kms.cursor.height = req.height;
+        }
+        if (req.flags & DRM_MODE_CURSOR_MOVE) != 0 {
+            st.kms.cursor.x = req.x;
+            st.kms.cursor.y = req.y;
+        }
+        let cur = st.kms.cursor;
+        let buf = if cur.handle != 0 {
+            st.handles.get(&cur.handle).cloned()
+        } else {
+            None
+        };
+        (cur, buf)
+    };
+    sync_legacy_cursor_to_backend(dev, bo_changed, cur, buf);
     Ok(0)
 }
 
@@ -1358,26 +1532,50 @@ fn handle_cursor2(dev: &DrmDevice, arg: usize) -> SysResult<usize> {
     if req.crtc_id != DRM_CRTC_ID {
         return Err(Errno::ENOENT);
     }
-    let mut st = dev.state.lock();
-    if (req.flags & DRM_MODE_CURSOR_BO) != 0 {
-        st.kms.cursor.handle = req.handle;
-        st.kms.cursor.width = req.width;
-        st.kms.cursor.height = req.height;
-        st.kms.cursor.hot_x = req.hot_x;
-        st.kms.cursor.hot_y = req.hot_y;
-    }
-    if (req.flags & DRM_MODE_CURSOR_MOVE) != 0 {
-        st.kms.cursor.x = req.x;
-        st.kms.cursor.y = req.y;
-    }
+    let bo_changed = (req.flags & DRM_MODE_CURSOR_BO) != 0;
+    let (cur, buf) = {
+        let mut st = dev.state.lock();
+        if bo_changed {
+            st.kms.cursor.handle = req.handle;
+            st.kms.cursor.width = req.width;
+            st.kms.cursor.height = req.height;
+            st.kms.cursor.hot_x = req.hot_x;
+            st.kms.cursor.hot_y = req.hot_y;
+        }
+        if (req.flags & DRM_MODE_CURSOR_MOVE) != 0 {
+            st.kms.cursor.x = req.x;
+            st.kms.cursor.y = req.y;
+        }
+        let cur = st.kms.cursor;
+        let buf = if cur.handle != 0 {
+            st.handles.get(&cur.handle).cloned()
+        } else {
+            None
+        };
+        (cur, buf)
+    };
+    sync_legacy_cursor_to_backend(dev, bo_changed, cur, buf);
     Ok(0)
 }
 
-fn handle_get_plane_resources(_dev: &DrmDevice, arg: usize) -> SysResult<usize> {
+fn handle_get_plane_resources(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usize> {
     let mut req: DrmModeGetPlaneRes = read_user_struct(arg)?;
-    let planes = [DRM_PLANE_ID];
+    // Match upstream Linux virtio-gpu KMS: expose the virtualized cursor plane (`DRM_CURSOR_PLANE_ID`)
+    // once the client opts into `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` (as wlroots 0.18+ does).
+    let show_cursor = dev
+        .state
+        .lock()
+        .client_ref(client_key)
+        .map(|c| c.client_caps.cursor_plane_hotspot)
+        .unwrap_or(false);
+    let planes_two = [DRM_PLANE_ID, DRM_CURSOR_PLANE_ID];
+    let planes: &[u32] = if show_cursor {
+        &planes_two
+    } else {
+        &planes_two[..1]
+    };
     if req.plane_id_ptr != 0 && (req.count_planes as usize) >= planes.len() {
-        write_user_slice(req.plane_id_ptr as usize, &planes)?;
+        write_user_slice(req.plane_id_ptr as usize, planes)?;
     }
     req.count_planes = planes.len() as u32;
     write_user_struct(arg, &req)?;
@@ -1386,33 +1584,95 @@ fn handle_get_plane_resources(_dev: &DrmDevice, arg: usize) -> SysResult<usize> 
 
 fn handle_get_plane(dev: &DrmDevice, arg: usize) -> SysResult<usize> {
     let mut req: DrmModeGetPlane = read_user_struct(arg)?;
-    if req.plane_id != DRM_PLANE_ID {
-        return Err(Errno::ENOENT);
-    }
-    let (crtc_id, fb_id) = {
-        let st = dev.state.lock();
-        (st.kms.plane.crtc_id, st.kms.plane.fb_id)
+    let (plane_id, formats, crtc_id, fb_id): (u32, &[u32], u32, u32) = match req.plane_id {
+        DRM_PLANE_ID => {
+            let st = dev.state.lock();
+            (
+                DRM_PLANE_ID,
+                &PLANE_FORMATS,
+                st.kms.plane.crtc_id,
+                st.kms.plane.fb_id,
+            )
+        }
+        DRM_CURSOR_PLANE_ID => {
+            let st = dev.state.lock();
+            (
+                DRM_CURSOR_PLANE_ID,
+                &CURSOR_PLANE_FORMATS,
+                st.kms.cursor_plane.crtc_id,
+                st.kms.cursor_plane.fb_id,
+            )
+        }
+        _ => return Err(Errno::ENOENT),
     };
-    if req.format_type_ptr != 0 && (req.count_format_types as usize) >= PLANE_FORMATS.len() {
-        write_user_slice(req.format_type_ptr as usize, &PLANE_FORMATS)?;
+    if req.format_type_ptr != 0 && (req.count_format_types as usize) >= formats.len() {
+        write_user_slice(req.format_type_ptr as usize, formats)?;
     }
-    req.plane_id = DRM_PLANE_ID;
+    req.plane_id = plane_id;
     req.crtc_id = crtc_id;
     req.fb_id = fb_id;
     req.possible_crtcs = 1; // bit 0 -> CRTC index 0 (ID 3)
     req.gamma_size = 0;
-    req.count_format_types = PLANE_FORMATS.len() as u32;
+    req.count_format_types = formats.len() as u32;
     write_user_struct(arg, &req)?;
     Ok(0)
 }
 
 fn handle_set_plane(dev: &DrmDevice, arg: usize) -> SysResult<usize> {
     let req: DrmModeSetPlane = read_user_struct(arg)?;
-    if req.plane_id != DRM_PLANE_ID {
+    if req.plane_id != DRM_PLANE_ID && req.plane_id != DRM_CURSOR_PLANE_ID {
         return Err(Errno::ENOENT);
     }
     if req.crtc_id != 0 && req.crtc_id != DRM_CRTC_ID {
         return Err(Errno::ENOENT);
+    }
+    if req.plane_id == DRM_CURSOR_PLANE_ID {
+        let target = {
+            let mut st = dev.state.lock();
+            if req.fb_id == 0 {
+                st.kms.cursor_plane.fb_id = 0;
+                st.kms.cursor_plane.crtc_id = 0;
+                None
+            } else {
+                let fb = st.fbs.get(&req.fb_id).ok_or(Errno::ENOENT)?;
+                if fb.width > 64 || fb.height > 64 {
+                    return Err(Errno::EINVAL);
+                }
+                let tup = (fb.buffer.clone(), fb.width, fb.height, fb.pitch);
+                st.kms.cursor_plane.fb_id = req.fb_id;
+                st.kms.cursor_plane.crtc_id = if req.crtc_id != 0 {
+                    req.crtc_id
+                } else {
+                    DRM_CRTC_ID
+                };
+                st.kms.cursor_plane.src_x = req.src_x as u64;
+                st.kms.cursor_plane.src_y = req.src_y as u64;
+                st.kms.cursor_plane.src_w = req.src_w as u64;
+                st.kms.cursor_plane.src_h = req.src_h as u64;
+                st.kms.cursor_plane.crtc_x = req.crtc_x as i64;
+                st.kms.cursor_plane.crtc_y = req.crtc_y as i64;
+                st.kms.cursor_plane.crtc_w = req.crtc_w as u64;
+                st.kms.cursor_plane.crtc_h = req.crtc_h as u64;
+                Some((
+                    tup,
+                    req.crtc_x,
+                    req.crtc_y,
+                    st.kms.cursor_plane.hotspot_x,
+                    st.kms.cursor_plane.hotspot_y,
+                ))
+            }
+        };
+        match target {
+            Some(((buf, w, h, pitch), x, y, hx, hy)) => {
+                let _ = dev
+                    .backend
+                    .update_cursor_2d(0, x, y, hx, hy, Some((&buf.pages, w, h, pitch)));
+            }
+            None => {
+                let _ = dev.backend.update_cursor_2d(0, 0, 0, 0, 0, None);
+            }
+        }
+        return Ok(0);
     }
     let target = {
         let mut st = dev.state.lock();
@@ -1640,6 +1900,46 @@ fn apply_single_property(
                     _ => return Err(Errno::EINVAL),
                 }
             }
+            DRM_CURSOR_PLANE_ID => {
+                if obj_type != DRM_MODE_OBJECT_ANY && obj_type != DRM_MODE_OBJECT_PLANE {
+                    return Err(Errno::ENOENT);
+                }
+                match prop_id {
+                    PROP_PLANE_FB_ID => {
+                        let fb_id = value as u32;
+                        if fb_id != 0 {
+                            let fb = st.fbs.get(&fb_id).ok_or(Errno::ENOENT)?;
+                            if fb.width > 64 || fb.height > 64 {
+                                return Err(Errno::EINVAL);
+                            }
+                        }
+                        st.kms.cursor_plane.fb_id = fb_id;
+                    }
+                    PROP_PLANE_CRTC_ID => {
+                        if value != 0 && value != DRM_CRTC_ID as u64 {
+                            return Err(Errno::EINVAL);
+                        }
+                        st.kms.cursor_plane.crtc_id = value as u32;
+                    }
+                    PROP_PLANE_SRC_X => st.kms.cursor_plane.src_x = value,
+                    PROP_PLANE_SRC_Y => st.kms.cursor_plane.src_y = value,
+                    PROP_PLANE_SRC_W => st.kms.cursor_plane.src_w = value,
+                    PROP_PLANE_SRC_H => st.kms.cursor_plane.src_h = value,
+                    PROP_PLANE_CRTC_X => st.kms.cursor_plane.crtc_x = value as i64,
+                    PROP_PLANE_CRTC_Y => st.kms.cursor_plane.crtc_y = value as i64,
+                    PROP_PLANE_CRTC_W => st.kms.cursor_plane.crtc_w = value,
+                    PROP_PLANE_CRTC_H => st.kms.cursor_plane.crtc_h = value,
+                    PROP_PLANE_IN_FENCE_FD => {
+                        let fd = value as i32;
+                        if fd < -1 {
+                            return Err(Errno::EINVAL);
+                        }
+                    }
+                    PROP_PLANE_HOTSPOT_X => st.kms.cursor_plane.hotspot_x = value as i32,
+                    PROP_PLANE_HOTSPOT_Y => st.kms.cursor_plane.hotspot_y = value as i32,
+                    _ => return Err(Errno::EINVAL),
+                }
+            }
             _ => return Err(Errno::ENOENT),
         }
     }
@@ -1765,17 +2065,73 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
     let want_event = !test_only && (req.flags & DRM_MODE_PAGE_FLIP_EVENT) != 0;
     let (def_w, def_h) = dev.backend.preferred_mode();
 
+    enum AtomicPrimaryAction {
+        Noop,
+        Disable,
+        Present {
+            buf: Arc<DumbBuffer>,
+            _owned_res: Option<Arc<crate::drm::OwnedGpuResource>>,
+            res_id: u32,
+            fb_id: u32,
+            w: u32,
+            h: u32,
+            pitch: u32,
+            bpp: u32,
+            pixel_format: u32,
+            damage_rects: Vec<DamageRect>,
+            transfer_rect: Option<DamageRect>,
+            flush_rect: Option<DamageRect>,
+        },
+    }
+
+    enum AtomicCursorAction {
+        Noop,
+        Hide,
+        Update {
+            buf: Arc<DumbBuffer>,
+            w: u32,
+            h: u32,
+            pitch: u32,
+            x: i32,
+            y: i32,
+            hot_x: i32,
+            hot_y: i32,
+        },
+        Move {
+            x: i32,
+            y: i32,
+            hot_x: i32,
+            hot_y: i32,
+        },
+    }
+
     // Validate all object/property updates atomically against a staged copy before committing.
-    let (staged_plane, staged_crtc, staged_conn, out_fence_ptr) = {
+    let (
+        staged_plane,
+        staged_cursor_plane,
+        staged_crtc,
+        staged_conn,
+        out_fence_ptr,
+        touched_cursor,
+        cursor_fb_touched,
+        is_cursor_only,
+    ) = {
         let mut st = dev.state.lock();
         if want_event && st.client_mut(client_key).pending_flip {
             return Err(Errno::EBUSY);
         }
 
-        let mut staged_plane = st.kms.plane;
+        let prev_plane = st.kms.plane;
+        let mut staged_plane = prev_plane;
+        let mut staged_cursor_plane = st.kms.cursor_plane;
         let mut staged_crtc = st.kms.crtc;
         let mut staged_conn = st.kms.connector;
+        let prev_crtc_active = st.kms.crtc.active;
+        let prev_crtc_mode_id = st.kms.crtc.mode_id;
         let mut out_fence_ptr = 0u64;
+        let mut touched_primary = false;
+        let mut touched_cursor = false;
+        let mut cursor_fb_touched = false;
 
         let mut cursor = 0usize;
         for i in 0..count_objs {
@@ -1792,48 +2148,94 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
                 }
 
                 match obj_id {
-                    DRM_PLANE_ID => match prop_id {
-                        PROP_PLANE_FB_ID => {
-                            let fb_id = val as u32;
-                            if fb_id != 0 && !st.fbs.contains_key(&fb_id) {
-                                return Err(Errno::ENOENT);
+                    DRM_PLANE_ID => {
+                        touched_primary = true;
+                        match prop_id {
+                            PROP_PLANE_FB_ID => {
+                                let fb_id = val as u32;
+                                if fb_id != 0 && !st.fbs.contains_key(&fb_id) {
+                                    return Err(Errno::ENOENT);
+                                }
+                                staged_plane.fb_id = fb_id;
                             }
-                            staged_plane.fb_id = fb_id;
-                        }
-                        PROP_PLANE_CRTC_ID => {
-                            if val != 0 && val != DRM_CRTC_ID as u64 {
-                                return Err(Errno::EINVAL);
+                            PROP_PLANE_CRTC_ID => {
+                                if val != 0 && val != DRM_CRTC_ID as u64 {
+                                    return Err(Errno::EINVAL);
+                                }
+                                staged_plane.crtc_id = val as u32;
                             }
-                            staged_plane.crtc_id = val as u32;
-                        }
-                        PROP_PLANE_SRC_X => staged_plane.src_x = val,
-                        PROP_PLANE_SRC_Y => staged_plane.src_y = val,
-                        PROP_PLANE_SRC_W => staged_plane.src_w = val,
-                        PROP_PLANE_SRC_H => staged_plane.src_h = val,
-                        PROP_PLANE_CRTC_X => staged_plane.crtc_x = val as i64,
-                        PROP_PLANE_CRTC_Y => staged_plane.crtc_y = val as i64,
-                        PROP_PLANE_CRTC_W => staged_plane.crtc_w = val,
-                        PROP_PLANE_CRTC_H => staged_plane.crtc_h = val,
-                        PROP_PLANE_IN_FENCE_FD => {
-                            let fd = val as i32;
-                            if fd < -1 {
-                                return Err(Errno::EINVAL);
-                            }
-                        }
-                        PROP_PLANE_FB_DAMAGE_CLIPS => {
-                            if val != 0 {
-                                let blob_len = st
-                                    .kms
-                                    .lookup_blob_len(val as u32)
-                                    .ok_or(Errno::ENOENT)?;
-                                if blob_len % size_of::<DrmModeRect>() != 0 {
+                            PROP_PLANE_SRC_X => staged_plane.src_x = val,
+                            PROP_PLANE_SRC_Y => staged_plane.src_y = val,
+                            PROP_PLANE_SRC_W => staged_plane.src_w = val,
+                            PROP_PLANE_SRC_H => staged_plane.src_h = val,
+                            PROP_PLANE_CRTC_X => staged_plane.crtc_x = val as i64,
+                            PROP_PLANE_CRTC_Y => staged_plane.crtc_y = val as i64,
+                            PROP_PLANE_CRTC_W => staged_plane.crtc_w = val,
+                            PROP_PLANE_CRTC_H => staged_plane.crtc_h = val,
+                            PROP_PLANE_IN_FENCE_FD => {
+                                let fd = val as i32;
+                                if fd < -1 {
                                     return Err(Errno::EINVAL);
                                 }
                             }
-                            staged_plane.fb_damage_clips = val as u32;
+                            PROP_PLANE_FB_DAMAGE_CLIPS => {
+                                if val != 0 {
+                                    let blob_len = st
+                                        .kms
+                                        .lookup_blob_len(val as u32)
+                                        .ok_or(Errno::ENOENT)?;
+                                    if blob_len % size_of::<DrmModeRect>() != 0 {
+                                        return Err(Errno::EINVAL);
+                                    }
+                                }
+                                staged_plane.fb_damage_clips = val as u32;
+                            }
+                            _ => return Err(Errno::EINVAL),
                         }
-                        _ => return Err(Errno::EINVAL),
-                    },
+                    }
+                    DRM_CURSOR_PLANE_ID => {
+                        touched_cursor = true;
+                        match prop_id {
+                            PROP_PLANE_FB_ID => {
+                                let fb_id = val as u32;
+                                if fb_id != 0 {
+                                    let fb = st.fbs.get(&fb_id).ok_or(Errno::ENOENT)?;
+                                    if fb.width > 64 || fb.height > 64 {
+                                        return Err(Errno::EINVAL);
+                                    }
+                                }
+                                staged_cursor_plane.fb_id = fb_id;
+                                cursor_fb_touched = true;
+                            }
+                            PROP_PLANE_CRTC_ID => {
+                                if val != 0 && val != DRM_CRTC_ID as u64 {
+                                    return Err(Errno::EINVAL);
+                                }
+                                staged_cursor_plane.crtc_id = val as u32;
+                            }
+                            PROP_PLANE_SRC_X => staged_cursor_plane.src_x = val,
+                            PROP_PLANE_SRC_Y => staged_cursor_plane.src_y = val,
+                            PROP_PLANE_SRC_W => staged_cursor_plane.src_w = val,
+                            PROP_PLANE_SRC_H => staged_cursor_plane.src_h = val,
+                            PROP_PLANE_CRTC_X => staged_cursor_plane.crtc_x = val as i64,
+                            PROP_PLANE_CRTC_Y => staged_cursor_plane.crtc_y = val as i64,
+                            PROP_PLANE_CRTC_W => staged_cursor_plane.crtc_w = val,
+                            PROP_PLANE_CRTC_H => staged_cursor_plane.crtc_h = val,
+                            PROP_PLANE_IN_FENCE_FD => {
+                                let fd = val as i32;
+                                if fd < -1 {
+                                    return Err(Errno::EINVAL);
+                                }
+                            }
+                            PROP_PLANE_HOTSPOT_X => {
+                                staged_cursor_plane.hotspot_x = val as i32;
+                            }
+                            PROP_PLANE_HOTSPOT_Y => {
+                                staged_cursor_plane.hotspot_y = val as i32;
+                            }
+                            _ => return Err(Errno::EINVAL),
+                        }
+                    }
                     DRM_CRTC_ID => match prop_id {
                         PROP_CRTC_ACTIVE => {
                             if val > 1 {
@@ -1882,7 +2284,35 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
             return Ok(0);
         }
 
-        (staged_plane, staged_crtc, staged_conn, out_fence_ptr)
+        let crtc_active_or_mode_changed =
+            staged_crtc.active != prev_crtc_active || staged_crtc.mode_id != prev_crtc_mode_id;
+        let primary_state_changed = staged_plane.fb_id != prev_plane.fb_id
+            || staged_plane.crtc_id != prev_plane.crtc_id
+            || staged_plane.src_x != prev_plane.src_x
+            || staged_plane.src_y != prev_plane.src_y
+            || staged_plane.src_w != prev_plane.src_w
+            || staged_plane.src_h != prev_plane.src_h
+            || staged_plane.crtc_x != prev_plane.crtc_x
+            || staged_plane.crtc_y != prev_plane.crtc_y
+            || staged_plane.crtc_w != prev_plane.crtc_w
+            || staged_plane.crtc_h != prev_plane.crtc_h
+            || staged_plane.fb_damage_clips != 0;
+        // wlroots re-emits unchanged primary plane props (with `FB_DAMAGE_CLIPS=0` and same `FB_ID`)
+        // alongside `DRM_CURSOR_PLANE_ID` on pure cursor moves; treat that as cursor-only so pointer
+        // motion performs ZERO primary framebuffer transfers or flushes.
+        let is_cursor_only = touched_cursor
+            && !crtc_active_or_mode_changed
+            && (!touched_primary || (!primary_state_changed && prev_plane.fb_id != 0));
+        (
+            staged_plane,
+            staged_cursor_plane,
+            staged_crtc,
+            staged_conn,
+            out_fence_ptr,
+            touched_cursor,
+            cursor_fb_touched,
+            is_cursor_only,
+        )
     };
 
     // Write OUT_FENCE_PTR (`-1i32`, no async fence FD) outside lock BEFORE mutating hardware state
@@ -1891,9 +2321,9 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
         write_user_struct(out_fence_ptr as usize, &-1i32)?;
     }
 
-    // Reserve pending-flip slot, resolve swapchain-safe `FB_DAMAGE_CLIPS`, and snapshot target FB.
+    // Reserve pending-flip slot, resolve multi-rect `FB_DAMAGE_CLIPS`, and snapshot target FBs.
     let is_async = (req.flags & DRM_MODE_PAGE_FLIP_ASYNC) != 0;
-    let target_fb = {
+    let (primary_action, cursor_action) = {
         let mut st = dev.state.lock();
         if let Some(now_ns) = DrmDevice::monotonic_now_ns() {
             st.advance_scheduled_flips(now_ns);
@@ -1906,7 +2336,9 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
             cli.pending_flip = true;
         }
 
-        if staged_crtc.active != 0 && staged_plane.fb_id != 0 {
+        let primary_action = if is_cursor_only {
+            AtomicPrimaryAction::Noop
+        } else if staged_crtc.active != 0 && staged_plane.fb_id != 0 {
             let fb_id = staged_plane.fb_id;
             let fb_meta = st.fbs.get(&fb_id).map(|fb| {
                 (
@@ -1918,12 +2350,15 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
                     fb.height,
                     fb.pitch,
                     fb.bpp,
+                    fb.pixel_format,
                     fb.pending_transfer,
                 )
             });
             match fb_meta {
-                Some((buf, owned_res, res_id, fb_id, w, h, pitch, bpp, prev_pending)) => {
-                    // Compute bounding damage rectangle from `FB_DAMAGE_CLIPS` (or full-frame if absent).
+                Some((buf, owned_res, res_id, fb_id, w, h, pitch, bpp, pixel_format, prev_pending)) => {
+                    // Collect individual clamped rects from `FB_DAMAGE_CLIPS` (up to 4 disjoint
+                    // clips, or bounding union if >4 clips or no clips blob).
+                    let mut damage_rects: Vec<DamageRect> = Vec::new();
                     let flush_rect: Option<DamageRect> = if staged_plane.fb_damage_clips != 0 {
                         if let Some(blob) = st.kms.user_blobs.get(&staged_plane.fb_damage_clips) {
                             if blob.len() >= size_of::<DrmModeRect>() {
@@ -1947,7 +2382,16 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
                                         .clamp(w, h)
                                         {
                                             acc = DamageRect::union_opt(acc, Some(clamped));
+                                            if damage_rects.len() < 4 {
+                                                damage_rects.push(clamped);
+                                            }
                                         }
+                                    }
+                                }
+                                if blob.len() / size_of::<DrmModeRect>() > 4 {
+                                    damage_rects.clear();
+                                    if let Some(u) = acc {
+                                        damage_rects.push(u);
                                     }
                                 }
                                 acc
@@ -1958,13 +2402,13 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
                             Some(DamageRect::full(w, h))
                         }
                     } else {
+                        // Leave `damage_rects` empty when `FB_DAMAGE_CLIPS == 0` so persistent
+                        // scanout diffs against `primary_fb` and skips unchanged cursor-move flips,
+                        // while fallback backends still receive full-frame `flush_rect`.
                         Some(DamageRect::full(w, h))
                     };
 
-                    // Swapchain-exact upload region: transfer this FB's accumulated missed rects
-                    // unioned with this frame's damage, clear its pending rect, and propagate
-                    // this frame's damage into all other live FBs so double/triple buffering stays
-                    // 100% pixel-exact on host VirtIO-GPU surfaces.
+                    // Keep swapchain `pending_transfer` exact for fallback backends (e.g. SoftwareDisplayBackend).
                     let transfer_rect =
                         DamageRect::union_opt(prev_pending, flush_rect).and_then(|r| r.clamp(w, h));
                     for (&other_id, other_fb) in st.fbs.iter_mut() {
@@ -1977,18 +2421,20 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
                         }
                     }
 
-                    Some((
+                    AtomicPrimaryAction::Present {
                         buf,
-                        owned_res,
+                        _owned_res: owned_res,
                         res_id,
                         fb_id,
                         w,
                         h,
                         pitch,
                         bpp,
+                        pixel_format,
+                        damage_rects,
                         transfer_rect,
                         flush_rect,
-                    ))
+                    }
                 }
                 None => {
                     if want_event {
@@ -1998,30 +2444,72 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
                 }
             }
         } else {
-            None
-        }
+            AtomicPrimaryAction::Disable
+        };
+
+        let cursor_action = if staged_crtc.active == 0 {
+            if st.kms.cursor_plane.fb_id != 0 {
+                AtomicCursorAction::Hide
+            } else {
+                AtomicCursorAction::Noop
+            }
+        } else if !touched_cursor {
+            AtomicCursorAction::Noop
+        } else if staged_cursor_plane.fb_id == 0 || staged_cursor_plane.crtc_id == 0 {
+            AtomicCursorAction::Hide
+        } else if cursor_fb_touched || st.kms.cursor_plane.fb_id != staged_cursor_plane.fb_id {
+            match st.fbs.get(&staged_cursor_plane.fb_id) {
+                Some(cfb) => AtomicCursorAction::Update {
+                    buf: cfb.buffer.clone(),
+                    w: cfb.width,
+                    h: cfb.height,
+                    pitch: cfb.pitch,
+                    x: staged_cursor_plane.crtc_x as i32,
+                    y: staged_cursor_plane.crtc_y as i32,
+                    hot_x: staged_cursor_plane.hotspot_x,
+                    hot_y: staged_cursor_plane.hotspot_y,
+                },
+                None => {
+                    if want_event {
+                        st.client_mut(client_key).pending_flip = false;
+                    }
+                    return Err(Errno::ENOENT);
+                }
+            }
+        } else {
+            AtomicCursorAction::Move {
+                x: staged_cursor_plane.crtc_x as i32,
+                y: staged_cursor_plane.crtc_y as i32,
+                hot_x: staged_cursor_plane.hotspot_x,
+                hot_y: staged_cursor_plane.hotspot_y,
+            }
+        };
+
+        (primary_action, cursor_action)
     };
 
-    // Perform hardware VirtIO-GPU 2D scanout & batched damage flush outside `dev.state` lock.
+    // Perform hardware VirtIO-GPU 2D primary scanout & cursorq commands outside `dev.state` lock.
     r20_core::perf::PERF
         .drm_atomic_commits
         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let flush_res = match &target_fb {
-        Some((buf, _owned_res, res_id, fb_id, w, h, pitch, bpp, transfer_rect, flush_rect)) => {
-            let is_full = match transfer_rect {
-                Some(r) => r.w >= *w && r.h >= *h,
-                None => false,
-            };
-            if is_full {
-                r20_core::perf::PERF
-                    .drm_full_flushes
-                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            } else {
-                r20_core::perf::PERF
-                    .drm_partial_flushes
-                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            }
-            dev.scanout_and_flush_damage(
+    let flush_res: SysResult<bool> = match &primary_action {
+        AtomicPrimaryAction::Noop => Ok(false),
+        AtomicPrimaryAction::Disable => dev.disable_scanout().map(|_| false),
+        AtomicPrimaryAction::Present {
+            buf,
+            res_id,
+            fb_id,
+            w,
+            h,
+            pitch,
+            bpp,
+            pixel_format,
+            damage_rects,
+            transfer_rect,
+            flush_rect,
+            ..
+        } => {
+            let flushed = dev.scanout_and_flush_damage_rects(
                 buf,
                 *res_id,
                 *fb_id,
@@ -2029,27 +2517,74 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
                 *h,
                 *pitch,
                 *bpp,
+                *pixel_format,
+                damage_rects,
                 *transfer_rect,
                 *flush_rect,
-            )
+            )?;
+            if flushed {
+                let is_full = match flush_rect {
+                    Some(r) => !damage_rects.is_empty() && r.w >= *w && r.h >= *h,
+                    None => false,
+                };
+                if is_full {
+                    r20_core::perf::PERF
+                        .drm_full_flushes
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                } else {
+                    r20_core::perf::PERF
+                        .drm_partial_flushes
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Ok(flushed)
         }
-        None => dev.disable_scanout(),
     };
 
-    if let Err(e) = flush_res {
-        if want_event {
-            dev.state.lock().client_mut(client_key).pending_flip = false;
+    let primary_flushed = match flush_res {
+        Ok(f) => f,
+        Err(e) => {
+            if want_event {
+                dev.state.lock().client_mut(client_key).pending_flip = false;
+            }
+            return Err(e);
         }
-        return Err(e);
+    };
+
+    match cursor_action {
+        AtomicCursorAction::Noop => {}
+        AtomicCursorAction::Hide => {
+            let _ = dev.backend.update_cursor_2d(0, 0, 0, 0, 0, None);
+        }
+        AtomicCursorAction::Update {
+            buf,
+            w,
+            h,
+            pitch,
+            x,
+            y,
+            hot_x,
+            hot_y,
+        } => {
+            let _ = dev
+                .backend
+                .update_cursor_2d(0, x, y, hot_x, hot_y, Some((&buf.pages, w, h, pitch)));
+        }
+        AtomicCursorAction::Move { x, y, hot_x, hot_y } => {
+            let _ = dev.backend.move_cursor_2d(0, x, y, hot_x, hot_y);
+        }
     }
 
-    // Commit staged state and emit or 60 Hz VBlank-pace monotonic flip event if requested.
+    // Commit staged state and emit flip event (cursor-only / pixel-unchanged commits complete
+    // immediately without waiting on a primary 60 Hz VBlank slot).
+    let effective_async = is_async || is_cursor_only || (touched_cursor && !primary_flushed);
     let wake_now = {
         let mut st = dev.state.lock();
         let mut committed_plane = staged_plane;
         // Linux DRM atomic semantics: `FB_DAMAGE_CLIPS` applies only to the current commit.
         committed_plane.fb_damage_clips = 0;
         st.kms.plane = committed_plane;
+        st.kms.cursor_plane = staged_cursor_plane;
         st.kms.crtc = staged_crtc;
         st.kms.connector = staged_conn;
         st.crtc_fb_id = if staged_crtc.active != 0 {
@@ -2058,7 +2593,12 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
             0
         };
         if want_event {
-            DrmDevice::emit_or_schedule_flip_locked(&mut st, client_key, req.user_data, is_async)
+            DrmDevice::emit_or_schedule_flip_locked(
+                &mut st,
+                client_key,
+                req.user_data,
+                effective_async,
+            )
         } else {
             false
         }
@@ -2095,7 +2635,11 @@ fn handle_create_lease(
         for id in ids {
             if !matches!(
                 id,
-                DRM_CONNECTOR_ID | DRM_ENCODER_ID | DRM_CRTC_ID | DRM_PLANE_ID
+                DRM_CONNECTOR_ID
+                    | DRM_ENCODER_ID
+                    | DRM_CRTC_ID
+                    | DRM_PLANE_ID
+                    | DRM_CURSOR_PLANE_ID
             ) {
                 return Err(Errno::ENOENT);
             }
@@ -2417,6 +2961,7 @@ impl DrmRenderDevice {
                 | DRM_IOCTL_MODE_ADDFB
                 | DRM_IOCTL_MODE_ADDFB2
                 | DRM_IOCTL_MODE_RMFB
+                | DRM_IOCTL_MODE_CLOSEFB
                 | DRM_IOCTL_MODE_PAGE_FLIP
                 | DRM_IOCTL_MODE_DIRTYFB
                 | DRM_IOCTL_MODE_CURSOR
@@ -3769,5 +4314,179 @@ mod tests {
         drop(full_file);
         drop(master);
         assert!(card.state.lock().kms.leases.is_empty());
+    }
+
+    #[test]
+    fn test_cursor_plane_hotspot_cap_and_atomic_cursor_only_commits() {
+        let sw = Arc::new(SoftwareDisplayBackend::new(1920, 1080).expect("sw"));
+        let card = Arc::new(DrmDevice::new(0, sw.clone()));
+        let cli = card.open_client(OpenFlags::O_RDWR);
+
+        // Before opting into DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT, only primary plane 4 is exposed.
+        let mut pids = [0u32; 4];
+        let mut pres = DrmModeGetPlaneRes {
+            plane_id_ptr: pids.as_mut_ptr() as u64,
+            count_planes: 4,
+            _pad: 0,
+        };
+        cli.ioctl(DRM_IOCTL_MODE_GETPLANERESOURCES, &mut pres as *mut _ as usize)
+            .expect("GETPLANERESOURCES default");
+        assert_eq!(pres.count_planes, 1);
+        assert_eq!(pids[0], DRM_PLANE_ID);
+
+        // Enable ATOMIC + CURSOR_PLANE_HOTSPOT -> GETPLANERESOURCES exposes [4, 5].
+        for cap in [DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT] {
+            let sc = DrmSetClientCap {
+                capability: cap,
+                value: 1,
+            };
+            cli.ioctl(DRM_IOCTL_SET_CLIENT_CAP, &sc as *const _ as usize)
+                .expect("SET_CLIENT_CAP");
+        }
+        pres.count_planes = 4;
+        cli.ioctl(DRM_IOCTL_MODE_GETPLANERESOURCES, &mut pres as *mut _ as usize)
+            .expect("GETPLANERESOURCES hotspot");
+        assert_eq!(pres.count_planes, 2);
+        assert_eq!(&pids[..2], &[DRM_PLANE_ID, DRM_CURSOR_PLANE_ID]);
+
+        // GETPLANE on cursor plane 5 reports AR24 format.
+        let mut fmts = [0u32; 4];
+        let mut gp = DrmModeGetPlane {
+            plane_id: DRM_CURSOR_PLANE_ID,
+            count_format_types: 4,
+            format_type_ptr: fmts.as_mut_ptr() as u64,
+            ..Default::default()
+        };
+        cli.ioctl(DRM_IOCTL_MODE_GETPLANE, &mut gp as *mut _ as usize)
+            .expect("GETPLANE cursor");
+        assert_eq!(gp.count_format_types, 1);
+        assert_eq!(fmts[0], DRM_FORMAT_ARGB8888);
+
+        // OBJ_GETPROPERTIES on cursor plane 5 exposes type=CURSOR, HOTSPOT_X, HOTSPOT_Y, IN_FORMATS.
+        let mut prop_ids = [0u32; 24];
+        let mut prop_vals = [0u64; 24];
+        let mut ogp = DrmModeObjGetProperties {
+            props_ptr: prop_ids.as_mut_ptr() as u64,
+            prop_values_ptr: prop_vals.as_mut_ptr() as u64,
+            count_props: 24,
+            obj_id: DRM_CURSOR_PLANE_ID,
+            obj_type: DRM_MODE_OBJECT_PLANE,
+            _pad: 0,
+        };
+        cli.ioctl(
+            DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
+            &mut ogp as *mut _ as usize,
+        )
+        .expect("OBJ_GETPROPERTIES cursor");
+        let n = ogp.count_props as usize;
+        assert!(prop_ids[..n].contains(&PROP_PLANE_HOTSPOT_X));
+        assert!(prop_ids[..n].contains(&PROP_PLANE_HOTSPOT_Y));
+        let type_idx = prop_ids[..n]
+            .iter()
+            .position(|&p| p == PROP_PLANE_TYPE)
+            .unwrap();
+        assert_eq!(prop_vals[type_idx], DRM_PLANE_TYPE_CURSOR);
+
+        // Create 64x64 AR24 cursor dumb buffer + FB.
+        let mut dumb = DrmModeCreateDumb {
+            width: 64,
+            height: 64,
+            bpp: 32,
+            ..Default::default()
+        };
+        cli.ioctl(DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb as *mut _ as usize)
+            .expect("create cursor dumb");
+        let mut fb2 = DrmModeFbCmd2 {
+            width: 64,
+            height: 64,
+            pixel_format: DRM_FORMAT_ARGB8888,
+            handles: [dumb.handle, 0, 0, 0],
+            pitches: [dumb.pitch, 0, 0, 0],
+            ..Default::default()
+        };
+        cli.ioctl(DRM_IOCTL_MODE_ADDFB2, &mut fb2 as *mut _ as usize)
+            .expect("addfb2 cursor");
+
+        // Atomic cursor-only commit: updates hardware cursor WITHOUT touching primary scanout!
+        assert_eq!(sw.flush_count(), 0);
+        let objs = [DRM_CURSOR_PLANE_ID];
+        let counts = [9u32];
+        let props = [
+            PROP_PLANE_FB_ID,
+            PROP_PLANE_CRTC_ID,
+            PROP_PLANE_SRC_W,
+            PROP_PLANE_SRC_H,
+            PROP_PLANE_CRTC_X,
+            PROP_PLANE_CRTC_Y,
+            PROP_PLANE_CRTC_W,
+            PROP_PLANE_CRTC_H,
+            PROP_PLANE_HOTSPOT_X,
+        ];
+        let vals = [
+            fb2.fb_id as u64,
+            DRM_CRTC_ID as u64,
+            64u64 << 16,
+            64u64 << 16,
+            100u64,
+            200u64,
+            64u64,
+            64u64,
+            4u64,
+        ];
+        let atomic_show = DrmModeAtomic {
+            flags: DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK,
+            count_objs: 1,
+            objs_ptr: objs.as_ptr() as u64,
+            count_props_ptr: counts.as_ptr() as u64,
+            props_ptr: props.as_ptr() as u64,
+            prop_values_ptr: vals.as_ptr() as u64,
+            reserved: 0,
+            user_data: 0xC001,
+        };
+        cli.ioctl(DRM_IOCTL_MODE_ATOMIC, &atomic_show as *const _ as usize)
+            .expect("atomic cursor show");
+        assert_eq!(sw.flush_count(), 0, "cursor-only commit must not flush primary FB");
+        assert_eq!(sw.cursor_update_count(), 1);
+        assert!(sw.cursor_visible());
+        let mut ev = [0u8; size_of::<DrmEventVblank>()];
+        assert_eq!(cli.read(&mut ev), Ok(size_of::<DrmEventVblank>()));
+
+        // Cursor position-only move uses fast move_cursor_2d with ZERO primary flush!
+        let m_counts = [2u32];
+        let m_props = [PROP_PLANE_CRTC_X, PROP_PLANE_CRTC_Y];
+        let m_vals = [150u64, 250u64];
+        let atomic_move = DrmModeAtomic {
+            flags: DRM_MODE_ATOMIC_NONBLOCK,
+            count_objs: 1,
+            objs_ptr: objs.as_ptr() as u64,
+            count_props_ptr: m_counts.as_ptr() as u64,
+            props_ptr: m_props.as_ptr() as u64,
+            prop_values_ptr: m_vals.as_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        cli.ioctl(DRM_IOCTL_MODE_ATOMIC, &atomic_move as *const _ as usize)
+            .expect("atomic cursor move");
+        assert_eq!(sw.flush_count(), 0);
+        assert_eq!(sw.cursor_move_count(), 1);
+
+        // Hide cursor via FB_ID = 0.
+        let h_counts = [2u32];
+        let h_props = [PROP_PLANE_FB_ID, PROP_PLANE_CRTC_ID];
+        let h_vals = [0u64, 0u64];
+        let atomic_hide = DrmModeAtomic {
+            flags: DRM_MODE_ATOMIC_NONBLOCK,
+            count_objs: 1,
+            objs_ptr: objs.as_ptr() as u64,
+            count_props_ptr: h_counts.as_ptr() as u64,
+            props_ptr: h_props.as_ptr() as u64,
+            prop_values_ptr: h_vals.as_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        cli.ioctl(DRM_IOCTL_MODE_ATOMIC, &atomic_hide as *const _ as usize)
+            .expect("atomic cursor hide");
+        assert!(!sw.cursor_visible());
+        assert_eq!(sw.flush_count(), 0);
     }
 }

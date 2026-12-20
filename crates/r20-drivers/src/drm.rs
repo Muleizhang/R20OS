@@ -8,7 +8,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::mem::size_of;
-use core::sync::atomic::{fence, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use r20_core::addr::{align_up, checked_align_up, PAGE_SIZE};
 use r20_core::dev_iface::{GpuDevice, GpuDisplayInfo};
@@ -28,7 +28,7 @@ use crate::usercopy::{
     write_user_struct,
 };
 use crate::virtio::gpu::{
-    GpuDisplayBackend, VirtioGpuMemEntry, DEFAULT_HEIGHT, DEFAULT_WIDTH,
+    GpuDisplayBackend, PersistentPresent, VirtioGpuMemEntry, DEFAULT_HEIGHT, DEFAULT_WIDTH,
     VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
     VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM, VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM,
 };
@@ -84,6 +84,8 @@ pub const DRM_IOCTL_MODE_DESTROY_DUMB: usize =
     drm_ioc(IOC_READ | IOC_WRITE, 0xB4, size_of::<DrmModeDestroyDumb>());
 pub const DRM_IOCTL_MODE_ADDFB2: usize =
     drm_ioc(IOC_READ | IOC_WRITE, 0xB8, size_of::<DrmModeFbCmd2>());
+pub const DRM_IOCTL_MODE_CLOSEFB: usize =
+    drm_ioc(IOC_READ | IOC_WRITE, 0xD0, size_of::<DrmModeCloseFb>());
 
 /// DRM capability IDs (`DRM_CAP_*`).
 pub const DRM_CAP_DUMB_BUFFER: u64 = 0x1;
@@ -162,6 +164,7 @@ pub const DRM_CONNECTOR_ID: u32 = 1;
 pub const DRM_ENCODER_ID: u32 = 2;
 pub const DRM_CRTC_ID: u32 = 3;
 pub const DRM_PLANE_ID: u32 = 4;
+pub const DRM_CURSOR_PLANE_ID: u32 = 5;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
@@ -444,6 +447,14 @@ const _: () = assert!(size_of::<DrmModeFbCmd2>() == 104);
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
+pub struct DrmModeCloseFb {
+    pub fb_id: u32,
+    pub pad: u32,
+}
+const _: () = assert!(size_of::<DrmModeCloseFb>() == 8);
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct DrmClipRect {
     pub x1: u16,
     pub y1: u16,
@@ -505,6 +516,7 @@ const _: () = assert!(DRM_IOCTL_MODE_CREATE_DUMB == 0xC020_64B2);
 const _: () = assert!(DRM_IOCTL_MODE_MAP_DUMB == 0xC010_64B3);
 const _: () = assert!(DRM_IOCTL_MODE_DESTROY_DUMB == 0xC004_64B4);
 const _: () = assert!(DRM_IOCTL_MODE_ADDFB2 == 0xC068_64B8);
+const _: () = assert!(DRM_IOCTL_MODE_CLOSEFB == 0xC008_64D0);
 
 // ---------------------------------------------------------------------------
 // Software headless fallback display backend
@@ -526,6 +538,9 @@ pub struct SoftwareDisplayBackend {
     next_res_id: AtomicU32,
     flush_count: AtomicU64,
     active_scanout_res: AtomicU32,
+    cursor_updates: AtomicU64,
+    cursor_moves: AtomicU64,
+    cursor_visible: AtomicBool,
     resources: IrqSpinLock<BTreeMap<u32, SwResource>>,
 }
 
@@ -546,6 +561,9 @@ impl SoftwareDisplayBackend {
             next_res_id: AtomicU32::new(2),
             flush_count: AtomicU64::new(0),
             active_scanout_res: AtomicU32::new(0),
+            cursor_updates: AtomicU64::new(0),
+            cursor_moves: AtomicU64::new(0),
+            cursor_visible: AtomicBool::new(false),
             resources: IrqSpinLock::with_rank(BTreeMap::new(), LockRank::File),
         })
     }
@@ -556,6 +574,18 @@ impl SoftwareDisplayBackend {
 
     pub fn flush_count(&self) -> u64 {
         self.flush_count.load(Ordering::Relaxed)
+    }
+
+    pub fn cursor_update_count(&self) -> u64 {
+        self.cursor_updates.load(Ordering::Relaxed)
+    }
+
+    pub fn cursor_move_count(&self) -> u64 {
+        self.cursor_moves.load(Ordering::Relaxed)
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor_visible.load(Ordering::Acquire)
     }
 
     pub fn active_scanout_resource(&self) -> u32 {
@@ -643,6 +673,35 @@ impl GpuDisplayBackend for SoftwareDisplayBackend {
             self.active_scanout_res.store(0, Ordering::Release);
         }
         Ok(())
+    }
+
+    fn update_cursor_2d(
+        &self,
+        _scanout_id: u32,
+        _x: i32,
+        _y: i32,
+        _hot_x: i32,
+        _hot_y: i32,
+        img: Option<(&[BackingPage], u32, u32, u32)>,
+    ) -> SysResult<bool> {
+        self.cursor_visible.store(img.is_some(), Ordering::Release);
+        self.cursor_updates.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    fn move_cursor_2d(
+        &self,
+        _scanout_id: u32,
+        _x: i32,
+        _y: i32,
+        _hot_x: i32,
+        _hot_y: i32,
+    ) -> SysResult<bool> {
+        if !self.cursor_visible.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        self.cursor_moves.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
     }
 }
 
@@ -1157,6 +1216,9 @@ pub(crate) struct DrmCardState {
     pub(crate) scanout_stats: ScanoutStats,
     pub(crate) active_scanout_res: u32,
     pub(crate) active_scanout_dims: (u32, u32),
+    /// True once VirtIO-GPU scanout 0 is bound to its persistent contiguous primary resource
+    /// (allowing zero-`SET_SCANOUT` dirty-rect blits across double/triple-buffered page flips).
+    pub(crate) persistent_scanout_bound: bool,
     pub(crate) last_scanned_buf: Option<(Weak<DumbBuffer>, u32, u32, u32)>,
     pub(crate) stats_checksum_dirty: bool,
 }
@@ -1180,6 +1242,7 @@ impl DrmCardState {
             scanout_stats: ScanoutStats::default(),
             active_scanout_res: 0,
             active_scanout_dims: (0, 0),
+            persistent_scanout_bound: false,
             last_scanned_buf: None,
             stats_checksum_dirty: false,
         }
@@ -1342,6 +1405,100 @@ impl DrmDevice {
             .unwrap_or(false)
     }
 
+    /// Present `damage_rects` via the zero-`SET_SCANOUT` persistent scanout blit path when
+    /// supported by the backend (e.g. `VirtioGpu` 2D), falling back seamlessly to per-FB
+    /// `present_2d` for non-matching geometry/formats or `SoftwareDisplayBackend`.
+    /// Returns `Ok(true)` if primary pixels were actually flushed to the display, or `Ok(false)`
+    /// if the frame was byte-identical (`PersistentPresent::Unchanged`) and skipped host flush.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scanout_and_flush_damage_rects(
+        &self,
+        buf: &Arc<DumbBuffer>,
+        res_id: u32,
+        fb_id: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        bpp: u32,
+        pixel_format: u32,
+        damage_rects: &[DamageRect],
+        fallback_transfer_rect: Option<DamageRect>,
+        fallback_flush_rect: Option<DamageRect>,
+    ) -> SysResult<bool> {
+        let was_persistent = self.state.lock().persistent_scanout_bound;
+        let virtio_fmt =
+            drm_format_to_virtio_gpu(pixel_format).unwrap_or(VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
+
+        let mut rect_tuples: [(u32, u32, u32, u32); 4] = [(0, 0, 0, 0); 4];
+        let mut rect_cnt = 0usize;
+        for &r in damage_rects.iter().take(4) {
+            if let Some(c) = r.clamp(width, height) {
+                rect_tuples[rect_cnt] = (c.x, c.y, c.w, c.h);
+                rect_cnt += 1;
+            }
+        }
+        let need_full_bind = !was_persistent;
+        let t0 = r20_core::perf::ticks_now();
+        let outcome = self.backend.present_persistent_2d(
+            0,
+            width,
+            height,
+            pitch,
+            virtio_fmt,
+            &buf.pages,
+            &rect_tuples[..rect_cnt],
+            need_full_bind,
+        )?;
+
+        match outcome {
+            PersistentPresent::Unchanged => {
+                let mut st = self.state.lock();
+                st.scanout_stats.last_fb_id = fb_id;
+                st.scanout_stats.last_resource_id = res_id;
+                return Ok(false);
+            }
+            PersistentPresent::Flushed(px) => {
+                r20_core::perf::PERF
+                    .drm_transfer_pixels
+                    .fetch_add(px, Ordering::Relaxed);
+                r20_core::perf::PERF
+                    .gpu_present_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                r20_core::perf::PERF
+                    .gpu_present_ticks
+                    .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+
+                let mut st = self.state.lock();
+                st.persistent_scanout_bound = true;
+                st.active_scanout_res = 1;
+                st.active_scanout_dims = (width, height);
+                st.scanout_stats.scanout_count = st.scanout_stats.scanout_count.wrapping_add(1);
+                st.scanout_stats.flush_count = st.scanout_stats.flush_count.wrapping_add(1);
+                st.scanout_stats.last_fb_id = fb_id;
+                st.scanout_stats.last_resource_id = res_id;
+                st.scanout_stats.last_width = width;
+                st.scanout_stats.last_height = height;
+                st.last_scanned_buf = Some((Arc::downgrade(buf), width, height, pitch));
+                st.stats_checksum_dirty = true;
+                return Ok(true);
+            }
+            PersistentPresent::Unsupported => {}
+        }
+
+        self.scanout_and_flush_damage(
+            buf,
+            res_id,
+            fb_id,
+            width,
+            height,
+            pitch,
+            bpp,
+            fallback_transfer_rect,
+            fallback_flush_rect,
+        )?;
+        Ok(true)
+    }
+
     /// Set scanout (only when resource/mode changed), transfer `transfer_rect`, and flush
     /// `flush_rect` in a single batched VirtIO-GPU kick, recording stats with lazy checksum.
     pub(crate) fn scanout_and_flush_damage(
@@ -1358,7 +1515,9 @@ impl DrmDevice {
     ) -> SysResult<()> {
         let need_set_scanout = {
             let st = self.state.lock();
-            st.active_scanout_res != res_id || st.active_scanout_dims != (width, height)
+            st.persistent_scanout_bound
+                || st.active_scanout_res != res_id
+                || st.active_scanout_dims != (width, height)
         };
         let bpp_bytes = (bpp / 8).max(1) as u64;
         let t_tuple = transfer_rect.and_then(|r| r.clamp(width, height)).map(|r| {
@@ -1385,6 +1544,7 @@ impl DrmDevice {
             .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
 
         let mut st = self.state.lock();
+        st.persistent_scanout_bound = false;
         st.active_scanout_res = res_id;
         st.active_scanout_dims = (width, height);
         st.scanout_stats.scanout_count = st.scanout_stats.scanout_count.wrapping_add(1);
@@ -1408,27 +1568,43 @@ impl DrmDevice {
         height: u32,
         pitch: u32,
     ) -> SysResult<()> {
-        let bpp = {
+        let (bpp, pixel_format) = {
             let mut st = self.state.lock();
             let mut bpp = 32u32;
+            let mut fmt = DRM_FORMAT_XRGB8888;
             for (&id, fb) in st.fbs.iter_mut() {
                 if id == fb_id {
                     fb.pending_transfer = None;
                     bpp = fb.bpp;
+                    fmt = fb.pixel_format;
                 } else {
                     fb.pending_transfer = Some(DamageRect::full(fb.width, fb.height));
                 }
             }
-            bpp
+            (bpp, fmt)
         };
-        let full = Some(DamageRect::full(width, height));
-        self.scanout_and_flush_damage(buf, res_id, fb_id, width, height, pitch, bpp, full, full)
+        let full = DamageRect::full(width, height);
+        let _ = self.scanout_and_flush_damage_rects(
+            buf,
+            res_id,
+            fb_id,
+            width,
+            height,
+            pitch,
+            bpp,
+            pixel_format,
+            &[],
+            Some(full),
+            Some(full),
+        )?;
+        Ok(())
     }
 
     /// Disable active scanout (`set_scanout(0, 0, 0, 0)`) and reset cached scanout tracking.
     pub(crate) fn disable_scanout(&self) -> SysResult<()> {
         self.backend.set_scanout(0, 0, 0, 0)?;
         let mut st = self.state.lock();
+        st.persistent_scanout_bound = false;
         st.active_scanout_res = 0;
         st.active_scanout_dims = (0, 0);
         Ok(())
@@ -2007,7 +2183,19 @@ impl DrmDevice {
 
     fn handle_rmfb(&self, arg: usize) -> SysResult<usize> {
         let fb_id: u32 = read_user_struct(arg)?;
-        let (removed, disable_scanout) = {
+        self.remove_fb_by_id(fb_id)
+    }
+
+    fn handle_closefb(&self, arg: usize) -> SysResult<usize> {
+        let req: DrmModeCloseFb = read_user_struct(arg)?;
+        if req.pad != 0 {
+            return Err(Errno::EINVAL);
+        }
+        self.remove_fb_by_id(req.fb_id)
+    }
+
+    fn remove_fb_by_id(&self, fb_id: u32) -> SysResult<usize> {
+        let (removed, disable_scanout, hide_cursor) = {
             let mut st = self.state.lock();
             let Some(removed) = st.fbs.remove(&fb_id) else {
                 return Err(Errno::ENOENT);
@@ -2015,14 +2203,24 @@ impl DrmDevice {
             if st.kms.plane.fb_id == fb_id {
                 st.kms.plane.fb_id = 0;
             }
+            let hide_cursor = if st.kms.cursor_plane.fb_id == fb_id {
+                st.kms.cursor_plane.fb_id = 0;
+                st.kms.cursor_plane.crtc_id = 0;
+                true
+            } else {
+                false
+            };
             let disable = if st.crtc_fb_id == fb_id {
                 st.crtc_fb_id = 0;
                 true
             } else {
                 false
             };
-            (removed, disable)
+            (removed, disable, hide_cursor)
         };
+        if hide_cursor {
+            let _ = self.backend.update_cursor_2d(0, 0, 0, 0, 0, None);
+        }
         if disable_scanout {
             let _ = self.disable_scanout();
         }
@@ -2033,7 +2231,7 @@ impl DrmDevice {
 
     fn handle_dirtyfb(&self, arg: usize) -> SysResult<usize> {
         let req: DrmModeFbDirtyCmd = read_user_struct(arg)?;
-        let (buf, _owned_res, res_id, width, height, pitch, bpp) = {
+        let (buf, _owned_res, res_id, width, height, pitch, bpp, pixel_format, use_persistent) = {
             let st = self.state.lock();
             let fb = st.fbs.get(&req.fb_id).ok_or(Errno::ENOENT)?;
             (
@@ -2044,51 +2242,85 @@ impl DrmDevice {
                 fb.height,
                 fb.pitch,
                 fb.bpp,
+                fb.pixel_format,
+                st.persistent_scanout_bound && st.crtc_fb_id == req.fb_id,
             )
         };
 
+        let mut damage_list = Vec::new();
         if req.num_clips > 0 && req.clips_ptr != 0 {
             let count = (req.num_clips as usize).min(256);
             let clips: Vec<DrmClipRect> = read_user_slice(req.clips_ptr as usize, count)?;
-            let bpp_bytes = (bpp / 8).max(1) as u64;
-            let mut merged: Option<DamageRect> = None;
             for c in clips {
                 let x = (c.x1 as u32).min(width);
                 let y = (c.y1 as u32).min(height);
                 let x2 = (c.x2 as u32).min(width);
                 let y2 = (c.y2 as u32).min(height);
                 if x2 > x && y2 > y {
-                    let r = DamageRect {
+                    damage_list.push(DamageRect {
                         x,
                         y,
                         w: x2 - x,
                         h: y2 - y,
-                    };
-                    merged = DamageRect::union_opt(merged, Some(r));
+                    });
                 }
             }
-            if let Some(r) = merged {
-                let off = (r.y as u64) * (pitch as u64) + (r.x as u64) * bpp_bytes;
-                self.backend.present_2d(
-                    0,
-                    res_id,
-                    width,
-                    height,
-                    false,
-                    Some((r.x, r.y, r.w, r.h, off)),
-                    Some((r.x, r.y, r.w, r.h)),
-                )?;
-            }
         } else {
-            self.backend.present_2d(
-                0,
-                res_id,
-                width,
-                height,
-                false,
-                Some((0, 0, width, height, 0)),
-                Some((0, 0, width, height)),
-            )?;
+            damage_list.push(DamageRect::full(width, height));
+        }
+
+        if !damage_list.is_empty() {
+            let merged = damage_list
+                .iter()
+                .copied()
+                .fold(None, |acc, r| DamageRect::union_opt(acc, Some(r)));
+            let mut handled = false;
+            if use_persistent {
+                let virtio_fmt = drm_format_to_virtio_gpu(pixel_format)
+                    .unwrap_or(VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
+                let mut tuples = [(0u32, 0u32, 0u32, 0u32); 4];
+                let n = if damage_list.len() <= 4 {
+                    for (i, r) in damage_list.iter().enumerate() {
+                        tuples[i] = (r.x, r.y, r.w, r.h);
+                    }
+                    damage_list.len()
+                } else if let Some(m) = merged {
+                    tuples[0] = (m.x, m.y, m.w, m.h);
+                    1
+                } else {
+                    0
+                };
+                if n > 0 {
+                    handled = !matches!(
+                        self.backend.present_persistent_2d(
+                            0,
+                            width,
+                            height,
+                            pitch,
+                            virtio_fmt,
+                            &buf.pages,
+                            &tuples[..n],
+                            false,
+                        )?,
+                        PersistentPresent::Unsupported
+                    );
+                }
+            }
+            if !handled {
+                if let Some(r) = merged {
+                    let bpp_bytes = (bpp / 8).max(1) as u64;
+                    let off = (r.y as u64) * (pitch as u64) + (r.x as u64) * bpp_bytes;
+                    self.backend.present_2d(
+                        0,
+                        res_id,
+                        width,
+                        height,
+                        false,
+                        Some((r.x, r.y, r.w, r.h, off)),
+                        Some((r.x, r.y, r.w, r.h)),
+                    )?;
+                }
+            }
         }
         {
             let mut st = self.state.lock();
@@ -2327,6 +2559,7 @@ impl DrmDevice {
             DRM_IOCTL_MODE_ADDFB2 => self.handle_addfb2(arg),
             DRM_IOCTL_MODE_GETFB => self.handle_getfb(arg),
             DRM_IOCTL_MODE_RMFB => self.handle_rmfb(arg),
+            DRM_IOCTL_MODE_CLOSEFB => self.handle_closefb(arg),
             DRM_IOCTL_MODE_DIRTYFB => self.handle_dirtyfb(arg),
             DRM_IOCTL_MODE_PAGE_FLIP => self.handle_page_flip(client_key, arg),
             _ => Err(Errno::ENOTTY),

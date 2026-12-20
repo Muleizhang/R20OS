@@ -498,7 +498,6 @@ export XDG_CONFIG_HOME=/root/.config
 export XDG_CACHE_HOME=/root/.cache
 export XDG_DATA_HOME=/root/.local/share
 export WLR_RENDERER=pixman
-export WLR_NO_HARDWARE_CURSORS=1
 export LIBSEAT_BACKEND=seatd
 export SEATD_SOCK=/run/seatd.sock
 export GDK_BACKEND=wayland

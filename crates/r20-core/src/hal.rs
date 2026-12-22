@@ -294,7 +294,8 @@ pub struct PageFaultInfo {
 
 /// Architecture-neutral hardware page table manipulation trait.
 pub trait PageTableOps: Send + Sync {
-    /// Map a single 4 KiB page at `va` -> `pa` with `flags`.
+    /// Map (or atomically update in-place) a single 4 KiB page at `va` -> `pa` with `flags`.
+    /// Returns `Err(Errno::EEXIST)` only if a 2 MiB huge mapping covers `va` and is not split.
     fn map_4k(&mut self, va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> SysResult<()>;
     /// Map a 2 MiB huge page at `va` -> `pa` with `flags` (`PageFlags::HUGE` implied).
     fn map_2m(&mut self, va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> SysResult<()>;

@@ -46,7 +46,8 @@ const DEFAULT_QUEUE_SIZE: u16 = 64;
 /// sequential reads/writes complete in a single VirtIO VMEXIT instead of 64 x 4 KiB round-trips).
 const HDR_OFFSET: usize = 0;
 const STATUS_OFFSET: usize = 64;
-const PREFERRED_DATA_CHUNK_BYTES: usize = 64 * PAGE_SIZE; // 256 KiB (order 6)
+const PREFERRED_DATA_CHUNK_BYTES: usize = 256 * PAGE_SIZE; // 1 MiB (order 8)
+const MEDIUM_DATA_CHUNK_BYTES: usize = 64 * PAGE_SIZE; // 256 KiB (order 6)
 const FALLBACK_DATA_CHUNK_BYTES: usize = 8 * PAGE_SIZE; // 32 KiB (order 3)
 
 /// VirtIO-Blk request header (16 bytes).
@@ -74,6 +75,8 @@ impl BlkHwQueue {
         let (data_dma, data_chunk_bytes) =
             if let Ok(buf) = DmaBuffer::alloc_zeroed(PREFERRED_DATA_CHUNK_BYTES) {
                 (buf, PREFERRED_DATA_CHUNK_BYTES)
+            } else if let Ok(buf) = DmaBuffer::alloc_zeroed(MEDIUM_DATA_CHUNK_BYTES) {
+                (buf, MEDIUM_DATA_CHUNK_BYTES)
             } else {
                 (
                     DmaBuffer::alloc_zeroed(FALLBACK_DATA_CHUNK_BYTES)?,
@@ -94,7 +97,7 @@ impl BlkHwQueue {
         sector: u64,
         data: &mut [u8],
     ) -> SysResult<()> {
-        let t0 = r20_core::perf::ticks_now();
+        let t0 = r20_core::perf::ticks_if_enabled();
         debug_assert!(data.len() <= self.data_chunk_bytes);
         let hdr = VirtioBlkReqHeader {
             req_type: VIRTIO_BLK_T_IN,
@@ -122,15 +125,9 @@ impl BlkHwQueue {
         let _ = self.vq.wait_for_used(transport, head)?;
 
         let status = unsafe { core::ptr::read_volatile(self.hdr_dma.as_ptr().add(STATUS_OFFSET)) };
-        r20_core::perf::PERF
-            .blk_read_ops
-            .fetch_add(1, Ordering::Relaxed);
-        r20_core::perf::PERF
-            .blk_read_bytes
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        r20_core::perf::PERF
-            .blk_read_ticks
-            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+        r20_core::perf::inc(&r20_core::perf::PERF.blk_read_ops);
+        r20_core::perf::add(&r20_core::perf::PERF.blk_read_bytes, data.len() as u64);
+        r20_core::perf::add_ticks(&r20_core::perf::PERF.blk_read_ticks, t0);
         match status {
             VIRTIO_BLK_S_OK => {
                 data.copy_from_slice(&self.data_dma.as_slice()[..data.len()]);
@@ -147,7 +144,7 @@ impl BlkHwQueue {
         sector: u64,
         data: &[u8],
     ) -> SysResult<()> {
-        let t0 = r20_core::perf::ticks_now();
+        let t0 = r20_core::perf::ticks_if_enabled();
         debug_assert!(data.len() <= self.data_chunk_bytes);
         let hdr = VirtioBlkReqHeader {
             req_type: VIRTIO_BLK_T_OUT,
@@ -176,15 +173,9 @@ impl BlkHwQueue {
         let _ = self.vq.wait_for_used(transport, head)?;
 
         let status = unsafe { core::ptr::read_volatile(self.hdr_dma.as_ptr().add(STATUS_OFFSET)) };
-        r20_core::perf::PERF
-            .blk_write_ops
-            .fetch_add(1, Ordering::Relaxed);
-        r20_core::perf::PERF
-            .blk_write_bytes
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        r20_core::perf::PERF
-            .blk_write_ticks
-            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+        r20_core::perf::inc(&r20_core::perf::PERF.blk_write_ops);
+        r20_core::perf::add(&r20_core::perf::PERF.blk_write_bytes, data.len() as u64);
+        r20_core::perf::add_ticks(&r20_core::perf::PERF.blk_write_ticks, t0);
         match status {
             VIRTIO_BLK_S_OK => Ok(()),
             VIRTIO_BLK_S_UNSUPP => Err(Errno::EOPNOTSUPP),
@@ -193,7 +184,7 @@ impl BlkHwQueue {
     }
 
     fn execute_flush(&mut self, transport: &dyn VirtioTransport) -> SysResult<()> {
-        let t0 = r20_core::perf::ticks_now();
+        let t0 = r20_core::perf::ticks_if_enabled();
         let hdr = VirtioBlkReqHeader {
             req_type: VIRTIO_BLK_T_FLUSH,
             reserved: 0,
@@ -219,12 +210,8 @@ impl BlkHwQueue {
         let _ = self.vq.wait_for_used(transport, head)?;
 
         let status = unsafe { core::ptr::read_volatile(self.hdr_dma.as_ptr().add(STATUS_OFFSET)) };
-        r20_core::perf::PERF
-            .blk_flush_ops
-            .fetch_add(1, Ordering::Relaxed);
-        r20_core::perf::PERF
-            .blk_flush_ticks
-            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+        r20_core::perf::inc(&r20_core::perf::PERF.blk_flush_ops);
+        r20_core::perf::add_ticks(&r20_core::perf::PERF.blk_flush_ticks, t0);
         match status {
             VIRTIO_BLK_S_OK => Ok(()),
             VIRTIO_BLK_S_UNSUPP => Err(Errno::EOPNOTSUPP),

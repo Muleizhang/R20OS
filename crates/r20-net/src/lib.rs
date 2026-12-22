@@ -17,6 +17,7 @@ pub mod ipv4;
 pub mod ipv6;
 pub mod loopback;
 pub mod netlink;
+pub mod ring;
 pub mod socket;
 pub mod tcp;
 pub mod udp;
@@ -171,13 +172,14 @@ impl NetWaitQueue {
     {
         #[cfg(test)]
         let host_start = std::time::Instant::now();
-        let kernel_start_ns = if timeout_ns.is_some() {
+        let kernel_start_ns = if timeout_ns.is_some() || poll_nics {
             kernel_monotonic_ns()
         } else {
             None
         };
         let mut kernel_slept_ns: u64 = 0;
-        let mut fast_yields: u32 = 0;
+        let mut fast_polls: u32 = 0;
+        let mut idle_sleeps: u32 = 0;
 
         loop {
             if cond() {
@@ -189,31 +191,47 @@ impl NetWaitQueue {
             }
 
             if let Some(sched) = KernelServices::sched() {
+                let elapsed_ns = match (kernel_start_ns, kernel_monotonic_ns()) {
+                    (Some(start), Some(now)) => now.saturating_sub(start).max(kernel_slept_ns),
+                    _ => kernel_slept_ns,
+                };
                 if let Some(limit_ns) = timeout_ns {
-                    let elapsed = match (kernel_start_ns, kernel_monotonic_ns()) {
-                        (Some(start), Some(now)) => now.saturating_sub(start).max(kernel_slept_ns),
-                        _ => kernel_slept_ns,
-                    };
-                    if elapsed >= limit_ns {
+                    if elapsed_ns >= limit_ns {
                         return Err(Errno::EAGAIN);
                     }
-                    if poll_nics && fast_yields < 4 {
-                        fast_yields += 1;
-                        sched.yield_now();
+                    if poll_nics && elapsed_ns < 250_000 && fast_polls < 128 {
+                        fast_polls += 1;
+                        if (fast_polls & 7) == 0 {
+                            sched.yield_now();
+                        } else {
+                            core::hint::spin_loop();
+                        }
                         continue;
                     }
-                    let slice = (limit_ns - elapsed).min(1_000_000);
+                    let step = if idle_sleeps < 4 { 250_000 } else { 1_000_000 };
+                    idle_sleeps = idle_sleeps.saturating_add(1);
+                    let slice = (limit_ns - elapsed_ns).min(step);
                     sched.sleep_ns(slice)?;
                     kernel_slept_ns = kernel_slept_ns.saturating_add(slice);
                     continue;
                 }
 
                 if poll_nics {
-                    if fast_yields < 4 {
-                        fast_yields += 1;
-                        sched.yield_now();
+                    // Adaptive NAPI-style busy-poll window (~250 us) before progressively
+                    // backing off to timed sleeps (250 us -> 1 ms): eliminates 1 ms stalls on
+                    // active SLIRP downloads & DNS queries without burning CPU on idle sockets.
+                    if elapsed_ns < 250_000 && fast_polls < 128 {
+                        fast_polls += 1;
+                        if (fast_polls & 7) == 0 {
+                            sched.yield_now();
+                        } else {
+                            core::hint::spin_loop();
+                        }
                     } else {
-                        sched.sleep_ns(1_000_000)?;
+                        let step = if idle_sleeps < 4 { 250_000 } else { 1_000_000 };
+                        idle_sleeps = idle_sleeps.saturating_add(1);
+                        sched.sleep_ns(step)?;
+                        kernel_slept_ns = kernel_slept_ns.saturating_add(step);
                     }
                     continue;
                 }
@@ -280,7 +298,14 @@ impl NetWaitQueue {
 
             #[cfg(not(test))]
             {
-                let _ = (timeout_ns, poll_nics, kernel_start_ns, kernel_slept_ns, fast_yields);
+                let _ = (
+                    timeout_ns,
+                    poll_nics,
+                    kernel_start_ns,
+                    kernel_slept_ns,
+                    fast_polls,
+                    idle_sleeps,
+                );
                 return Err(Errno::EAGAIN);
             }
         }

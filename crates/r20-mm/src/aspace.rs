@@ -146,6 +146,7 @@ pub struct TlbBatch {
     count: usize,
     total_pages: usize,
     flush_all: bool,
+    remote_needed: bool,
 }
 
 impl TlbBatch {
@@ -155,6 +156,7 @@ impl TlbBatch {
             count: 0,
             total_pages: 0,
             flush_all: false,
+            remote_needed: false,
         }
     }
 
@@ -178,8 +180,20 @@ impl TlbBatch {
         self.add_range(va.page_align_down(), PAGE_SIZE);
     }
 
-    /// Add `[va, va + len)` to this batch, coalescing with the previous entry if contiguous.
+    /// Add `[va, va + len)` for local + remote SMP TLB invalidation, coalescing contiguous ranges.
     pub fn add_range(&mut self, va: VirtAddr, len: usize) {
+        self.remote_needed = true;
+        self.add_range_inner(va, len);
+    }
+
+    /// Add `[va, va + len)` for local TLB invalidation ONLY (strict permission upgrades such as
+    /// `RO -> RW` or sole-owner COW promote where remote CPUs safely reload the upgraded PTE).
+    #[inline]
+    pub fn add_range_local_only(&mut self, va: VirtAddr, len: usize) {
+        self.add_range_inner(va, len);
+    }
+
+    fn add_range_inner(&mut self, va: VirtAddr, len: usize) {
         if len == 0 || self.flush_all {
             return;
         }
@@ -214,10 +228,11 @@ impl TlbBatch {
         }
     }
 
-    /// Force a full TLB invalidation for this batch.
+    /// Force a full TLB invalidation (local + remote) for this batch.
     #[inline]
     pub fn mark_flush_all(&mut self) {
         self.flush_all = true;
+        self.remote_needed = true;
     }
 
     /// Execute the batched invalidations on `pt` (local CPU) and issue remote SMP TLB shootdowns
@@ -243,10 +258,13 @@ impl TlbBatch {
         let cur_cpu = current_cpu_id() % MAX_CPUS;
         let cur_cpu_bit = 1u64 << cur_cpu;
 
-        // Fast path: if only the local CPU (or no CPU) has ever activated this address space,
-        // skip the remote CPU scan completely. (`tlb_gen.fetch_add(SeqCst)` already established
-        // the Dekker total order with lock-free `AddressSpace::activate()` on remote CPUs.)
-        let mut remote_mask = active_cpus.load(Ordering::SeqCst) & !cur_cpu_bit;
+        // Fast path: skip remote SMP shootdowns completely on local-only permission upgrades
+        // OR when only the local CPU (or no CPU) has ever activated this address space.
+        let mut remote_mask = if self.remote_needed {
+            active_cpus.load(Ordering::SeqCst) & !cur_cpu_bit
+        } else {
+            0
+        };
         if remote_mask != 0 {
             let candidates = remote_mask;
             let mut live_remote = 0u64;
@@ -294,10 +312,17 @@ impl TlbBatch {
                         off += PAGE_SIZE;
                     }
                 }
-                if remote_mask != 0 {
+            }
+            if remote_mask != 0 {
+                // Issue at most ONE remote LAPIC IPI per batch: ranged shootdown for a single
+                // contiguous range, or one full remote flush when multiple discontiguous ranges exist.
+                if self.count == 1 {
+                    let (va, len) = self.ranges[0];
                     Self::send_remote(remote_cb, remote_mask, va, len);
-                    counters.remote_shootdowns.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    Self::send_remote(remote_cb, remote_mask, VirtAddr::ZERO, usize::MAX);
                 }
+                counters.remote_shootdowns.fetch_add(1, Ordering::Relaxed);
             }
             counters
                 .local_page_flushes
@@ -314,22 +339,19 @@ impl TlbBatch {
         self.count = 0;
         self.total_pages = 0;
         self.flush_all = false;
+        self.remote_needed = false;
     }
 
     #[inline]
     fn send_remote(cb: Option<&RemoteTlbFlushFn>, cpu_mask: u64, va: VirtAddr, len: usize) {
-        let t0 = r20_core::perf::ticks_now();
+        let t0 = r20_core::perf::ticks_if_enabled();
         if let Some(f) = cb {
             f(cpu_mask, va, len);
         } else if let Some(hal) = KernelServices::hal() {
             hal.remote_tlb_flush(cpu_mask, va, len);
         }
-        r20_core::perf::PERF
-            .tlb_shootdowns
-            .fetch_add(1, Ordering::Relaxed);
-        r20_core::perf::PERF
-            .tlb_shootdown_ticks
-            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+        r20_core::perf::inc(&r20_core::perf::PERF.tlb_shootdowns);
+        r20_core::perf::add_ticks(&r20_core::perf::PERF.tlb_shootdown_ticks, t0);
     }
 }
 
@@ -643,9 +665,21 @@ impl AddressSpaceInner {
                 new_flags.insert(PageFlags::COW);
                 new_flags.remove(PageFlags::WRITE);
             }
+            let old_flags = entry.flags;
+            if new_flags == old_flags {
+                continue;
+            }
             self.pt.protect(va, size, new_flags)?;
             entry.flags = new_flags;
-            tlb.add_range(va, size);
+            // Strict permission upgrades (only adding bits to an already-present PTE) never
+            // require a remote SMP TLB shootdown: remote CPUs safely reload the upgraded PTE.
+            let is_strict_upgrade = old_flags.contains(PageFlags::PRESENT)
+                && old_flags.difference(new_flags).is_empty();
+            if is_strict_upgrade {
+                tlb.add_range_local_only(va, size);
+            } else {
+                tlb.add_range(va, size);
+            }
         }
         Ok(())
     }
@@ -1083,36 +1117,23 @@ impl AddressSpace {
     #[inline]
     fn copy_phys_page(&self, dst_pa: PhysAddr, src_pa: PhysAddr) {
         let hhdm = self.hhdm();
-        let src = src_pa.to_virt(hhdm).as_ptr::<u64>();
-        let dst = dst_pa.to_virt(hhdm).as_mut_ptr::<u64>();
-        // SAFETY: Both physical frames are live managed 4 KiB-aligned pages accessible via HHDM.
+        let src = src_pa.to_virt(hhdm).as_ptr::<u8>();
+        let dst = dst_pa.to_virt(hhdm).as_mut_ptr::<u8>();
+        // SAFETY: Both physical frames are distinct live managed 4 KiB pages accessible via HHDM.
         unsafe {
-            let mut s = src;
-            let mut d = dst;
-            let end = src.add(PAGE_SIZE / 8);
-            while s < end {
-                d.write(s.read());
-                d.add(1).write(s.add(1).read());
-                d.add(2).write(s.add(2).read());
-                d.add(3).write(s.add(3).read());
-                d.add(4).write(s.add(4).read());
-                d.add(5).write(s.add(5).read());
-                d.add(6).write(s.add(6).read());
-                d.add(7).write(s.add(7).read());
-                s = s.add(8);
-                d = d.add(8);
-            }
+            core::ptr::copy_nonoverlapping(src, dst, PAGE_SIZE);
         }
     }
 
     /// Resolve a COW write fault on an already-present 4 KiB mapping at `page_va`.
+    /// Returns `(old_frame_to_drop, needs_remote_tlb_flush)`.
     fn resolve_cow_4k_locked(
         &self,
         inner: &mut AddressSpaceInner,
         page_va: VirtAddr,
         vma_prot: MmapProt,
-        tlb: &mut TlbBatch,
-    ) -> SysResult<Option<FrameRef>> {
+        tlb: Option<&mut TlbBatch>,
+    ) -> SysResult<(Option<FrameRef>, bool)> {
         let key = page_va.as_u64();
         let old_pa = inner
             .mappings
@@ -1126,21 +1147,24 @@ impl AddressSpace {
 
         if rc == 1 {
             // Sole owner fast path (strictly `== 1`, never `0`/unmanaged): promote in-place!
+            // Strict RO -> RW upgrade on the same frame never requires a remote SMP shootdown.
             inner.pt.protect(page_va, PAGE_SIZE, new_flags)?;
             if let Some(entry) = inner.mappings.get_mut(&key) {
                 entry.flags = new_flags;
             }
-            tlb.add_page(page_va);
+            if let Some(t) = tlb {
+                t.add_range_local_only(page_va, PAGE_SIZE);
+            }
             self.thp_counters
                 .cow_promotes_4k
                 .fetch_add(1, Ordering::Relaxed);
-            Ok(None)
+            Ok((None, false))
         } else {
-            // Shared page: allocate fresh 4 KiB frame, copy contents, remap writable.
+            // Shared page: allocate fresh 4 KiB frame, copy contents, and overwrite PTE in-place
+            // (all 4 arch `map_4k` impls atomically replace an existing 4 KiB PTE in one walk).
             let new_frame = self.frame_alloc().alloc_4k()?;
             self.copy_phys_page(new_frame.pa(), old_pa);
 
-            let _ = inner.pt.unmap_4k(page_va);
             inner.pt.map_4k(page_va, new_frame.pa(), new_flags)?;
             let old_entry = inner.insert_mapping(
                 key,
@@ -1149,11 +1173,13 @@ impl AddressSpace {
                     flags: new_flags,
                 },
             );
-            tlb.add_page(page_va);
+            if let Some(t) = tlb {
+                t.add_page(page_va);
+            }
             self.thp_counters
                 .cow_copies_4k
                 .fetch_add(1, Ordering::Relaxed);
-            Ok(old_entry.map(|e| e.frame))
+            Ok((old_entry.map(|e| e.frame), true))
         }
     }
 }
@@ -1819,13 +1845,15 @@ impl AddressSpaceOps for AddressSpace {
         impl Drop for PfPerfGuard {
             #[inline]
             fn drop(&mut self) {
-                r20_core::perf::PERF.pf_total.fetch_add(1, Ordering::Relaxed);
-                r20_core::perf::PERF
-                    .pf_ticks
-                    .fetch_add(r20_core::perf::ticks_now().wrapping_sub(self.0), Ordering::Relaxed);
+                if r20_core::perf::is_enabled() {
+                    r20_core::perf::PERF.pf_total.fetch_add(1, Ordering::Relaxed);
+                    r20_core::perf::PERF
+                        .pf_ticks
+                        .fetch_add(r20_core::perf::ticks_now().wrapping_sub(self.0), Ordering::Relaxed);
+                }
             }
         }
-        let _pf_guard = PfPerfGuard(r20_core::perf::ticks_now());
+        let _pf_guard = PfPerfGuard(r20_core::perf::ticks_if_enabled());
         let fault_va = fault.fault_addr;
         let page_va = fault_va.page_align_down();
 
@@ -1870,9 +1898,9 @@ impl AddressSpaceOps for AddressSpace {
 
                     // Case A: Write fault on a COW mapping.
                     if fault.is_write && cur_flags.contains(PageFlags::COW) {
-                        r20_core::perf::PERF.pf_cow.fetch_add(1, Ordering::Relaxed);
-                        let mut tlb = TlbBatch::new();
+                        r20_core::perf::inc(&r20_core::perf::PERF.pf_cow);
                         if is_huge {
+                            let mut tlb = TlbBatch::new();
                             if is_2m_frame_exclusive(self.frame_alloc(), cur_pa)
                                 && vma_advice.hugepage != HugePageAdvice::NoHugePage
                             {
@@ -1887,7 +1915,7 @@ impl AddressSpaceOps for AddressSpace {
                                 if let Some(e) = inner.mappings.get_mut(&map_key) {
                                     e.flags = new_flags;
                                 }
-                                tlb.add_range(VirtAddr::new(map_key), HUGE_PAGE_SIZE);
+                                tlb.add_range_local_only(VirtAddr::new(map_key), HUGE_PAGE_SIZE);
                                 self.flush_tlb_batch(&mut tlb, inner.pt.as_ref());
                                 self.thp_counters
                                     .thp_cow_promotes
@@ -1897,11 +1925,11 @@ impl AddressSpaceOps for AddressSpace {
                                 // Shared 2 MiB THP -> automatic split/demote into 512 x 4 KiB COW pages,
                                 // then resolve COW ONLY on the faulted 4 KiB page!
                                 inner.split_huge_mapping(map_key, &mut tlb, &self.thp_counters)?;
-                                let dropped = self.resolve_cow_4k_locked(
+                                let (dropped, _) = self.resolve_cow_4k_locked(
                                     &mut inner,
                                     page_va,
                                     vma_prot,
-                                    &mut tlb,
+                                    Some(&mut tlb),
                                 )?;
                                 self.flush_tlb_batch(&mut tlb, inner.pt.as_ref());
                                 drop(inner);
@@ -1909,13 +1937,21 @@ impl AddressSpaceOps for AddressSpace {
                                 return Ok(());
                             }
                         } else {
-                            let dropped = self.resolve_cow_4k_locked(
-                                &mut inner,
-                                page_va,
-                                vma_prot,
-                                &mut tlb,
-                            )?;
-                            self.flush_tlb_batch(&mut tlb, inner.pt.as_ref());
+                            // Fast 4 KiB COW path: avoids zeroing 536-byte `TlbBatch` and duplicate
+                            // local `invlpg` when no remote CPU shares this address space!
+                            let (dropped, needs_remote) =
+                                self.resolve_cow_4k_locked(&mut inner, page_va, vma_prot, None)?;
+                            if needs_remote {
+                                let cur_cpu = current_cpu_id() % MAX_CPUS;
+                                let remote_active =
+                                    (self.active_cpus.load(Ordering::SeqCst) & !(1u64 << cur_cpu))
+                                        != 0;
+                                if remote_active {
+                                    let mut tlb = TlbBatch::new();
+                                    tlb.add_page(page_va);
+                                    self.flush_tlb_batch(&mut tlb, inner.pt.as_ref());
+                                }
+                            }
                             drop(inner);
                             drop(dropped);
                             return Ok(());
@@ -1949,7 +1985,7 @@ impl AddressSpaceOps for AddressSpace {
                     ))
                 } else {
                     // Anonymous demand paging: try 2 MiB THP first when eligible!
-                    r20_core::perf::PERF.pf_anon.fetch_add(1, Ordering::Relaxed);
+                    r20_core::perf::inc(&r20_core::perf::PERF.pf_anon);
                     let thp_eligible = if vma_is_shared
                         || vma_advice.hugepage == HugePageAdvice::NoHugePage
                         || (vma_end.as_u64() - vma_start.as_u64()) < HUGE_PAGE_SIZE as u64
@@ -2004,7 +2040,7 @@ impl AddressSpaceOps for AddressSpace {
 
             // Phase 2: File-backed demand paging performed OUTSIDE `AddressSpace` lock
             // (preserving `LockRank::File (40) < LockRank::AddressSpace (60)`).
-            r20_core::perf::PERF.pf_file.fetch_add(1, Ordering::Relaxed);
+            r20_core::perf::inc(&r20_core::perf::PERF.pf_file);
             let (file, file_byte_off, is_shared, snap_vma_end) = file_fetch.unwrap();
             let file_page_idx = file_byte_off / PAGE_SIZE as u64;
 

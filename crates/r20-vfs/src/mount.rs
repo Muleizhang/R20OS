@@ -234,6 +234,49 @@ impl MountTable {
             .map(|m| (m.id, m.root.clone()))
     }
 
+    /// Zero-allocation longest-prefix mount lookup for a clean canonical absolute path
+    /// (no `.`, `..`, or `//`). Returns `(mount_id, cacheable, root_inode, relative_subpath)`
+    /// in a single read-lock acquisition without cloning any `MountEntry` strings.
+    pub fn resolve_clean_mount<'a>(
+        &self,
+        abs_path: &'a str,
+    ) -> Option<(u64, bool, Arc<dyn InodeOps>, &'a str)> {
+        let mounts = self.mounts.read();
+        let mut best_idx: Option<usize> = None;
+        let mut best_len: usize = 0;
+
+        for (i, m) in mounts.iter().enumerate() {
+            if m.target == "/" {
+                if best_idx.is_none() || best_len <= 1 {
+                    best_idx = Some(i);
+                    best_len = 1;
+                }
+            } else if abs_path == m.target {
+                if m.target.len() >= best_len {
+                    best_idx = Some(i);
+                    best_len = m.target.len();
+                }
+            } else if abs_path.starts_with(&m.target)
+                && abs_path.as_bytes().get(m.target.len()) == Some(&b'/')
+            {
+                if m.target.len() >= best_len {
+                    best_idx = Some(i);
+                    best_len = m.target.len();
+                }
+            }
+        }
+
+        let m = &mounts[best_idx?];
+        let rel = if m.target == "/" {
+            abs_path.trim_start_matches('/')
+        } else if abs_path.len() == m.target.len() {
+            ""
+        } else {
+            &abs_path[m.target.len() + 1..]
+        };
+        Some((m.id, m.cacheable, Arc::clone(&m.root), rel))
+    }
+
     /// Find the longest mount prefix matching canonical `abs_path`.
     /// Returns `(mount_entry, relative_subpath)` where `relative_subpath` has no leading `'/'`.
     pub fn resolve_mount<'a>(&self, abs_path: &'a str) -> Option<(MountEntry, &'a str)> {

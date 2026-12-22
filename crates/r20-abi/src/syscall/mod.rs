@@ -412,7 +412,8 @@ pub fn dispatch_for_arch(arch: ArchKind, frame: &mut dyn TrapFrame) {
         }
     };
 
-    let t0 = r20_core::perf::ticks_now();
+    let perf = r20_core::perf::is_enabled();
+    let t0 = if perf { r20_core::perf::ticks_now() } else { 0 };
     // Special syscalls that mutate `frame` directly (execve, rt_sigreturn, arch_prctl, clone/fork).
     let res: SysResult<usize> = match id {
         // --- File / VFS ---
@@ -879,7 +880,9 @@ pub fn dispatch_for_arch(arch: ArchKind, frame: &mut dyn TrapFrame) {
         }
     };
 
-    let dt = r20_core::perf::ticks_now().wrapping_sub(t0);
-    r20_core::perf::record_syscall(syscall_perf_bucket(id), dt);
+    if perf {
+        let dt = r20_core::perf::ticks_now().wrapping_sub(t0);
+        r20_core::perf::record_syscall(syscall_perf_bucket(id), dt);
+    }
     frame.set_ret(to_isize(res) as usize);
 }

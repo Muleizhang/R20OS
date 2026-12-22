@@ -2489,9 +2489,7 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
     };
 
     // Perform hardware VirtIO-GPU 2D primary scanout & cursorq commands outside `dev.state` lock.
-    r20_core::perf::PERF
-        .drm_atomic_commits
-        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    r20_core::perf::inc(&r20_core::perf::PERF.drm_atomic_commits);
     let flush_res: SysResult<bool> = match &primary_action {
         AtomicPrimaryAction::Noop => Ok(false),
         AtomicPrimaryAction::Disable => dev.disable_scanout().map(|_| false),
@@ -2528,13 +2526,9 @@ fn handle_atomic(dev: &DrmDevice, client_key: u64, arg: usize) -> SysResult<usiz
                     None => false,
                 };
                 if is_full {
-                    r20_core::perf::PERF
-                        .drm_full_flushes
-                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    r20_core::perf::inc(&r20_core::perf::PERF.drm_full_flushes);
                 } else {
-                    r20_core::perf::PERF
-                        .drm_partial_flushes
-                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    r20_core::perf::inc(&r20_core::perf::PERF.drm_partial_flushes);
                 }
             }
             Ok(flushed)

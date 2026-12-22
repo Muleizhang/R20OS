@@ -161,6 +161,10 @@ impl ZoneTable {
 struct BuddyCore {
     free_heads: [u64; NUM_ORDERS],
     order_counts: [usize; NUM_ORDERS],
+    /// Untouched `MAX_ORDER` (4 MiB) naturally-aligned physical spans seeded lazily at boot
+    /// so we never fault/dirty gigabytes of free guest RAM before allocation.
+    raw_order10: [PfnRange; MAX_RANGES],
+    raw_order10_len: usize,
     free_pages: usize,
     total_pages: usize,
 }
@@ -170,9 +174,30 @@ impl BuddyCore {
         Self {
             free_heads: [NO_PFN; NUM_ORDERS],
             order_counts: [0; NUM_ORDERS],
+            raw_order10: [PfnRange { start: 0, end: 0 }; MAX_RANGES],
+            raw_order10_len: 0,
             free_pages: 0,
             total_pages: 0,
         }
+    }
+
+    fn pop_raw_order10(&mut self) -> Option<u64> {
+        let block_pages = 1u64 << MAX_ORDER;
+        while self.raw_order10_len > 0 {
+            let idx = self.raw_order10_len - 1;
+            let span = &mut self.raw_order10[idx];
+            if span.end >= span.start + block_pages {
+                span.end -= block_pages;
+                let pfn = span.end;
+                if span.start >= span.end {
+                    self.raw_order10_len -= 1;
+                }
+                self.order_counts[MAX_ORDER] -= 1;
+                return Some(pfn);
+            }
+            self.raw_order10_len -= 1;
+        }
+        None
     }
 
     #[inline]
@@ -262,8 +287,10 @@ impl BuddyCore {
                 break;
             }
         }
-        let mut cur_order = found?;
-        let pfn = self.pop_free_block(zt, cur_order)?;
+        let (mut cur_order, pfn) = match found {
+            Some(o) => (o, self.pop_free_block(zt, o)?),
+            None => (MAX_ORDER, self.pop_raw_order10()?),
+        };
         let zone_idx = zt.find_zone_idx(pfn)?;
 
         while cur_order > order {
@@ -339,9 +366,12 @@ impl BuddyCore {
         };
         let zone = &zt.zones[zone_idx];
         let pages = 1usize << order;
-        for i in 1..pages {
-            zone.state_at(pfn + i as u64)
-                .store(pack_state(STATE_FREE_TAIL, 0), Ordering::Release);
+        if pages > 1 {
+            // SAFETY: `[pfn + 1, pfn + pages)` lies inside `zone` and `BuddyCore` lock is held.
+            unsafe {
+                let tail_ptr = zone.state_at(pfn + 1) as *const AtomicU8 as *mut u8;
+                core::ptr::write_bytes(tail_ptr, pack_state(STATE_FREE_TAIL, 0), pages - 1);
+            }
         }
         self.free_pages += pages;
 
@@ -366,7 +396,9 @@ impl BuddyCore {
     }
 
     /// Free an arbitrary contiguous range `[start_pfn, start_pfn + count)` by decomposing
-    /// it into maximal naturally-aligned buddy blocks and coalescing each one.
+    /// it into maximal naturally-aligned buddy blocks. Contiguous `MAX_ORDER` (4 MiB) runs
+    /// are recorded in `raw_order10` lazily without writing intrusive `FreeNode` headers into
+    /// untouched RAM pages (eliminates multi-second boot page-fault storms on multi-GiB guests).
     fn free_range(&mut self, zt: &ZoneTable, start_pfn: u64, count: usize) {
         let mut pfn = start_pfn;
         let end_pfn = start_pfn + count as u64;
@@ -379,8 +411,22 @@ impl BuddyCore {
             };
             let size_order = (u64::BITS - 1 - rem.leading_zeros()) as usize;
             let order = align_order.min(size_order).min(MAX_ORDER);
-            self.free_order(zt, pfn, order);
-            pfn += 1u64 << order;
+            if order == MAX_ORDER && self.raw_order10_len < MAX_RANGES {
+                let blocks = rem >> MAX_ORDER;
+                let run_pages = blocks << MAX_ORDER;
+                let run_end = pfn + run_pages;
+                self.raw_order10[self.raw_order10_len] = PfnRange {
+                    start: pfn,
+                    end: run_end,
+                };
+                self.raw_order10_len += 1;
+                self.order_counts[MAX_ORDER] += blocks as usize;
+                self.free_pages += run_pages as usize;
+                pfn = run_end;
+            } else {
+                self.free_order(zt, pfn, order);
+                pfn += 1u64 << order;
+            }
         }
     }
 }

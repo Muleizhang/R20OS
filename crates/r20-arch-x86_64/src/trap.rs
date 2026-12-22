@@ -468,7 +468,6 @@ fn deliver_user_exception_signal(frame: &X86TrapFrame, signo: u32, si_code: i32,
 #[no_mangle]
 extern "C" fn r20_syscall_dispatch(frame: &mut X86TrapFrame) {
     KernelServices::dispatch_syscall(frame);
-    KernelServices::service_deferred_polls();
     KernelServices::on_user_return(frame);
 }
 
@@ -483,7 +482,6 @@ extern "C" fn r20_trap_dispatch(frame: &mut X86TrapFrame) {
         unsafe {
             sti();
         }
-        KernelServices::service_deferred_polls();
         KernelServices::on_user_return(frame);
     }
 }

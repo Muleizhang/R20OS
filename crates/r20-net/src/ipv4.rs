@@ -39,29 +39,61 @@ pub fn next_ipv4_id() -> u16 {
 }
 
 /// Accumulate 16-bit big-endian words from `data` into a 32-bit one's-complement sum
-/// using a 4x-unrolled 64-bit accumulator (zero `unsafe`).
+/// using native 64-bit word folding (32 bytes/iter, zero `unsafe`).
 #[inline]
 pub fn checksum_add(sum: u32, data: &[u8]) -> u32 {
-    let mut acc = sum as u64;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
-        let w0 = u16::from_be_bytes([c[0], c[1]]) as u64;
-        let w1 = u16::from_be_bytes([c[2], c[3]]) as u64;
-        let w2 = u16::from_be_bytes([c[4], c[5]]) as u64;
-        let w3 = u16::from_be_bytes([c[6], c[7]]) as u64;
-        acc += w0 + w1 + w2 + w3;
+    #[cfg(target_endian = "little")]
+    {
+        // One's-complement summation is invariant under 16-bit lane byte-swapping;
+        // accumulate native little-endian 32-bit halves in u64, fold once, then swap to BE.
+        let mut le_acc: u64 = 0;
+        let mut chunks32 = data.chunks_exact(32);
+        for c in &mut chunks32 {
+            let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+            let w2 = u64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]);
+            let w3 = u64::from_le_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]);
+            le_acc += (w0 & 0xffff_ffff) + (w0 >> 32);
+            le_acc += (w1 & 0xffff_ffff) + (w1 >> 32);
+            le_acc += (w2 & 0xffff_ffff) + (w2 >> 32);
+            le_acc += (w3 & 0xffff_ffff) + (w3 >> 32);
+        }
+        let mut chunks8 = chunks32.remainder().chunks_exact(8);
+        for c in &mut chunks8 {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            le_acc += (w & 0xffff_ffff) + (w >> 32);
+        }
+        let mut pairs = chunks8.remainder().chunks_exact(2);
+        for pair in &mut pairs {
+            le_acc += u16::from_le_bytes([pair[0], pair[1]]) as u64;
+        }
+        if let Some(&b) = pairs.remainder().first() {
+            le_acc += b as u64;
+        }
+        while (le_acc >> 16) != 0 {
+            le_acc = (le_acc & 0xffff) + (le_acc >> 16);
+        }
+        let mut acc = (sum as u64) + ((le_acc as u16).swap_bytes() as u64);
+        while (acc >> 32) != 0 {
+            acc = (acc & 0xffff_ffff) + (acc >> 32);
+        }
+        acc as u32
     }
-    let mut pairs = chunks.remainder().chunks_exact(2);
-    for pair in &mut pairs {
-        acc += u16::from_be_bytes([pair[0], pair[1]]) as u64;
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut acc = sum as u64;
+        let mut pairs = data.chunks_exact(2);
+        for pair in &mut pairs {
+            acc += u16::from_be_bytes([pair[0], pair[1]]) as u64;
+        }
+        if let Some(&b) = pairs.remainder().first() {
+            acc += (b as u64) << 8;
+        }
+        while (acc >> 32) != 0 {
+            acc = (acc & 0xffff_ffff) + (acc >> 32);
+        }
+        acc as u32
     }
-    if let Some(&b) = pairs.remainder().first() {
-        acc += (b as u64) << 8;
-    }
-    while (acc >> 32) != 0 {
-        acc = (acc & 0xffff_ffff) + (acc >> 32);
-    }
-    acc as u32
 }
 
 /// Fold a 32-bit one's-complement accumulator into a 16-bit RFC 1071 checksum.

@@ -3039,3 +3039,43 @@ fn test_stage3_unix_scm_credentials_so_passcred_and_readable_bytes() {
         })
     );
 }
+
+#[test]
+fn test_unix_stream_16mib_bounded_ring_no_oom_and_integrity() {
+    // Regression test for unbounded UnixBuf coalescing OOM panic during sustained
+    // concurrent SOCK_STREAM transfers (e.g. 256 MiB unix_bw benchmark).
+    let stack = NetStack::new();
+    let (a, b) = stack
+        .socketpair(SockDomain::Unix, SockType::Stream, 0, 0)
+        .unwrap();
+    let total_bytes: usize = 16 * 1024 * 1024;
+
+    let writer = std::thread::spawn(move || {
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut sent = 0usize;
+        while sent < total_bytes {
+            let take = (total_bytes - sent).min(chunk.len());
+            for (i, byte) in chunk[..take].iter_mut().enumerate() {
+                *byte = ((sent + i) & 0xFF) as u8;
+            }
+            let n = a.sendto(&chunk[..take], 0, None).unwrap();
+            assert!(n > 0);
+            sent += n;
+        }
+        a.shutdown(SHUT_WR).unwrap();
+    });
+
+    let mut recv_buf = vec![0u8; 64 * 1024];
+    let mut received = 0usize;
+    while received < total_bytes {
+        let (n, _) = b.recvfrom(&mut recv_buf, 0).unwrap();
+        assert!(n > 0, "unexpected EOF at {}/{}", received, total_bytes);
+        for (i, &byte) in recv_buf[..n].iter().enumerate() {
+            let expected = ((received + i) & 0xFF) as u8;
+            assert_eq!(byte, expected, "corruption at byte offset {}", received + i);
+        }
+        received += n;
+    }
+    assert_eq!(b.recvfrom(&mut recv_buf, 0).unwrap().0, 0);
+    writer.join().unwrap();
+}

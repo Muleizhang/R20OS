@@ -662,9 +662,22 @@ impl PageTableOps for Aarch64PageTable {
         }
 
         let l3 = self.get_or_create_next_table(l2, l2_index(raw))?;
+        let idx = l3_index(raw);
+        let old = self.read_entry(l3, idx);
         let pte = encode_pte_4k(pa, flags);
-        self.write_entry(l3, l3_index(raw), pte);
-        tlbi_vae1is(va);
+        if (old & PTE_VALID) != 0 {
+            // ARMv8-A Break-Before-Make when replacing the output address of a valid 4 KiB PTE.
+            if (old & PTE_ADDR_MASK_4K) != (pte & PTE_ADDR_MASK_4K) {
+                self.write_entry(l3, idx, 0);
+                tlbi_vae1is(va);
+            }
+            self.write_entry(l3, idx, pte);
+            tlbi_vae1is(va);
+        } else {
+            // Fresh translation from invalid/non-present PTE: ARMv8-A never caches invalid PTEs.
+            self.write_entry(l3, idx, pte);
+            dsb_ishst();
+        }
         Ok(())
     }
 

@@ -660,11 +660,16 @@ impl PageTableOps for Sv39PageTable {
         let l0_pa = self.ensure_l0(va)?;
         let i0 = vpn0(va.as_u64());
         let pte = pa_to_pte_ppn(pa) | encode_leaf_flags(flags);
-        unsafe {
-            self.table_slice_mut(l0_pa)[i0] = pte;
-        }
+        let was_valid = unsafe {
+            let slot = &mut self.table_slice_mut(l0_pa)[i0];
+            let old = *slot;
+            *slot = pte;
+            (old & PTE_V) != 0
+        };
         fence(Ordering::Release);
-        sfence_vma_va(va);
+        if was_valid {
+            sfence_vma_va(va);
+        }
         Ok(())
     }
 

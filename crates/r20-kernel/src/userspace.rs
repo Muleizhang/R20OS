@@ -1117,11 +1117,9 @@ extern "C" fn cpu_idle_trampoline() -> ! {
                 KernelServices::service_deferred_polls();
                 continue;
             }
-            let t0 = r20_core::perf::ticks_now();
+            let t0 = r20_core::perf::ticks_if_enabled();
             hal.halt();
-            r20_core::perf::PERF
-                .idle_hlt_ticks
-                .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+            r20_core::perf::add_ticks(&r20_core::perf::PERF.idle_hlt_ticks, t0);
         } else {
             core::hint::spin_loop();
         }
@@ -1213,9 +1211,7 @@ fn context_switch_hook(prev_tid: TaskId, next_tid: TaskId) {
     if prev_tid == next_tid {
         return;
     }
-    r20_core::perf::PERF
-        .ctx_switches
-        .fetch_add(1, Ordering::Relaxed);
+    r20_core::perf::inc(&r20_core::perf::PERF.ctx_switches);
 
     let irq_flags = irq_save_disable();
     let cpu = current_cpu_id() % MAX_CPUS;
@@ -1474,9 +1470,12 @@ fn on_user_return(frame: &mut dyn TrapFrame) {
         return;
     };
 
-    // 99.9% lock-free fast path: when neither preemption nor signals are pending, return
-    // immediately without touching `TASK_EXEC_TABLE`, `Arc` refcounts, or `in_user_return`.
+    // 99.9% lock-free fast path: single-pass check for preemption or pending signals without
+    // touching `TASK_EXEC_TABLE`, `Arc` refcounts, or repeated `cpu_id()` HAL vtable calls.
     let cpu = current_cpu_id() % MAX_CPUS;
+    if !sched.needs_user_return_work(cpu) {
+        return;
+    }
     let want_resched = sched.need_resched(cpu) && sched.can_preempt(cpu);
     let tid = sched.current_task_id();
     if tid == TaskId::INVALID {
@@ -1729,11 +1728,9 @@ pub fn secondary_cpu_idle_loop(cpu_id: usize) -> ! {
                 KernelServices::service_deferred_polls();
                 continue;
             }
-            let t0 = r20_core::perf::ticks_now();
+            let t0 = r20_core::perf::ticks_if_enabled();
             hal.halt();
-            r20_core::perf::PERF
-                .idle_hlt_ticks
-                .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+            r20_core::perf::add_ticks(&r20_core::perf::PERF.idle_hlt_ticks, t0);
         } else {
             core::hint::spin_loop();
         }

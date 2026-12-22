@@ -334,6 +334,18 @@ impl VirtQueue {
         used_idx != self.last_used_idx
     }
 
+    /// Raw pointer to the device-written `used.idx` counter (valid for the lifetime of this queue).
+    #[inline]
+    pub fn used_idx_ptr_raw(&self) -> *const u16 {
+        self.used_idx_ptr()
+    }
+
+    /// Current driver-consumed `last_used_idx` cursor.
+    #[inline]
+    pub fn last_used_idx(&self) -> u16 {
+        self.last_used_idx
+    }
+
     /// Free all descriptors belonging to the chain starting at `head`.
     fn free_chain(&mut self, head: u16) {
         let mut cur = head;

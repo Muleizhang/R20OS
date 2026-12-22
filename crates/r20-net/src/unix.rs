@@ -15,6 +15,7 @@ use r20_core::net_iface::{ScmAncillary, ScmRights, SockType, SocketAddr, UCred};
 use r20_core::sync::{IrqSpinLock, LockRank, PollEvents, WaitQueue};
 use r20_core::vfs_iface::{FileMode, FileOps};
 
+use crate::ring::ByteRing;
 use crate::socket::{
     NetStack, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SHUT_RD, SHUT_RDWR, SHUT_WR,
 };
@@ -188,11 +189,21 @@ impl UnixMessage {
 }
 
 struct UnixRxInner {
+    /// Zero-alloc bounded circular byte ring used for plain `SOCK_STREAM` traffic whenever no
+    /// ancillary (`SCM_RIGHTS`/`SCM_CREDENTIALS`) message is pending in `queue`.
+    stream_ring: ByteRing,
     queue: VecDeque<UnixMessage>,
     queued_bytes: usize,
     buf_cap: usize,
     local_shut_rd: bool,
     peer_closed: bool,
+}
+
+impl UnixRxInner {
+    #[inline]
+    fn has_readable(&self) -> bool {
+        !self.stream_ring.is_empty() || !self.queue.is_empty()
+    }
 }
 
 /// Independent receive queue owned by one `AF_UNIX` socket endpoint.
@@ -212,6 +223,7 @@ impl UnixRxQueue {
         Arc::new(Self {
             inner: IrqSpinLock::with_rank(
                 UnixRxInner {
+                    stream_ring: ByteRing::with_capacity(buf_cap),
                     queue: VecDeque::new(),
                     queued_bytes: 0,
                     buf_cap,
@@ -721,8 +733,23 @@ impl UnixSocket {
                 let take = data.len().min(free);
                 let files = core::mem::take(&mut rights.files);
                 if files.is_empty() && cred.is_none() {
+                    if rx.queue.is_empty() {
+                        // Fast zero-alloc circular buffer path: bounded to `buf_cap`, never grows
+                        // unboundedly under sustained streaming (eliminates OOM panic).
+                        let written = rx.stream_ring.write_bytes(&data[..take]);
+                        rx.queued_bytes += written;
+                        drop(rx);
+                        peer_rx.bump_rx_gen();
+                        peer_rx.rx_wait.wake_all();
+                        return Ok(written);
+                    }
+                    // Mixed ancillary + stream fallback: cap single-node coalescing at 64 KiB
+                    // so `UnixBuf` can never grow unboundedly while a reader drains from the front.
                     if let Some(back) = rx.queue.back_mut() {
-                        if back.rights.is_empty() && back.cred.is_none() {
+                        if back.rights.is_empty()
+                            && back.cred.is_none()
+                            && back.data.len() + take <= 65_536
+                        {
                             back.data.extend_from_slice(&data[..take]);
                             rx.queued_bytes += take;
                             drop(rx);
@@ -860,7 +887,7 @@ impl UnixSocket {
         loop {
             {
                 let mut rx = self.rx.inner.lock();
-                if !rx.queue.is_empty() {
+                if rx.has_readable() {
                     let res = match self.sock_type {
                         SockType::Stream => Self::recv_stream_locked(
                             &mut rx,
@@ -892,7 +919,7 @@ impl UnixSocket {
             self.rx.rx_wait.wait_until_with(
                 || {
                     let rx = self.rx.inner.lock();
-                    !rx.queue.is_empty()
+                    rx.has_readable()
                         || rx.local_shut_rd
                         || (self.sock_type != SockType::Dgram && rx.peer_closed)
                 },
@@ -917,6 +944,25 @@ impl UnixSocket {
         let mut cred: Option<UCred> = None;
         let mut sender = None;
         let mut first = true;
+
+        // Always drain older plain-stream ring bytes before any subsequent ancillary messages.
+        if !rx.stream_ring.is_empty() {
+            let n = if peek {
+                rx.stream_ring.peek_bytes(buf)
+            } else {
+                let r = rx.stream_ring.read_bytes(buf);
+                rx.queued_bytes = rx.queued_bytes.saturating_sub(r);
+                r
+            };
+            copied += n;
+            if want_cred {
+                cred = fallback_cred;
+            }
+            if peek || copied >= buf.len() || rx.queue.is_empty() {
+                return (copied, fallback_peer, ScmAncillary { rights, cred });
+            }
+            first = false;
+        }
 
         while let Some(front) = rx.queue.front_mut() {
             if !first
@@ -1106,7 +1152,7 @@ impl UnixSocket {
             UnixState::Connected | UnixState::Unconnected => {
                 let (has_data, peer_closed, local_shut_rd) = {
                     let rx = self.rx.inner.lock();
-                    (!rx.queue.is_empty(), rx.peer_closed, rx.local_shut_rd)
+                    (rx.has_readable(), rx.peer_closed, rx.local_shut_rd)
                 };
                 if has_data || local_shut_rd || (self.sock_type != SockType::Dgram && peer_closed) {
                     ready |= PollEvents::POLLIN | PollEvents::POLLRDNORM;
@@ -1141,7 +1187,10 @@ impl UnixSocket {
     }
 
     pub fn set_rcvbuf(&self, bytes: usize) {
-        self.rx.inner.lock().buf_cap = bytes.clamp(4096, 4 * 1024 * 1024);
+        let cap = bytes.clamp(4096, 4 * 1024 * 1024);
+        let mut rx = self.rx.inner.lock();
+        rx.buf_cap = cap;
+        rx.stream_ring.set_capacity(cap);
     }
 
     pub fn rcvbuf(&self) -> usize {

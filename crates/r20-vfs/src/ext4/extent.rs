@@ -327,15 +327,21 @@ fn write_indices_to_node(node_buf: &mut [u8], max_entries: u16, depth: u16, indi
 
 #[derive(Copy, Clone)]
 enum LeafOp {
-    InsertBlock { logical_block: u32, phys_block: u64 },
-    MarkInitialized { logical_block: u32 },
+    InsertRun {
+        logical_block: u32,
+        phys_block: u64,
+        count: u16,
+    },
+    MarkInitialized {
+        logical_block: u32,
+    },
 }
 
 impl LeafOp {
     #[inline]
     fn logical_block(self) -> u32 {
         match self {
-            LeafOp::InsertBlock { logical_block, .. }
+            LeafOp::InsertRun { logical_block, .. }
             | LeafOp::MarkInitialized { logical_block } => logical_block,
         }
     }
@@ -376,10 +382,12 @@ fn apply_leaf_op_recursive(
 
     if hdr.depth == 0 {
         let mut leaves = match op {
-            LeafOp::InsertBlock {
+            LeafOp::InsertRun {
                 logical_block,
                 phys_block,
+                count: run_cnt,
             } => {
+                let run_u32 = run_cnt as u32;
                 let mut list = Vec::with_capacity(count + 1);
                 for i in 0..count {
                     list.push(ExtentLeaf::parse(&node_buf[12 + i * 12..]));
@@ -395,9 +403,9 @@ fn apply_leaf_op_recursive(
                     if !prev.is_unwritten()
                         && prev.ee_block.saturating_add(prev_len) == logical_block
                         && prev.ee_start.saturating_add(prev_len as u64) == phys_block
-                        && prev_len < EXT4_INIT_MAX_LEN as u32
+                        && prev_len.saturating_add(run_u32) <= EXT4_INIT_MAX_LEN as u32
                     {
-                        prev.ee_len += 1;
+                        prev.ee_len += run_cnt;
                         coalesced = true;
                         // Check if extending `prev` made it contiguous with `list[pos]`.
                         if pos < list.len() {
@@ -423,13 +431,13 @@ fn apply_leaf_op_recursive(
                     let next = &mut list[pos];
                     let next_len = next.actual_len();
                     if !next.is_unwritten()
-                        && logical_block.checked_add(1) == Some(next.ee_block)
-                        && phys_block.checked_add(1) == Some(next.ee_start)
-                        && next_len < EXT4_INIT_MAX_LEN as u32
+                        && logical_block.checked_add(run_u32) == Some(next.ee_block)
+                        && phys_block.checked_add(run_u32 as u64) == Some(next.ee_start)
+                        && next_len.saturating_add(run_u32) <= EXT4_INIT_MAX_LEN as u32
                     {
                         next.ee_block = logical_block;
                         next.ee_start = phys_block;
-                        next.ee_len += 1;
+                        next.ee_len += run_cnt;
                         coalesced = true;
                     }
                 }
@@ -438,7 +446,7 @@ fn apply_leaf_op_recursive(
                         pos,
                         ExtentLeaf {
                             ee_block: logical_block,
-                            ee_len: 1,
+                            ee_len: run_cnt,
                             ee_start: phys_block,
                         },
                     );
@@ -610,7 +618,7 @@ fn apply_extent_tree_op(
     core: &mut Ext4Core,
     inode: &mut Ext4DiskInode,
     op: LeafOp,
-    adds_data_block: bool,
+    added_data_blocks: u64,
 ) -> SysResult<()> {
     if !inode.uses_extents() {
         return Err(Errno::EOPNOTSUPP);
@@ -676,7 +684,7 @@ fn apply_extent_tree_op(
         NodeOpOutcome::Split { .. } => return Err(Errno::EIO),
     }
 
-    let total_added = added_meta_blocks + if adds_data_block { 1 } else { 0 };
+    let total_added = added_meta_blocks + added_data_blocks;
     if total_added > 0 {
         inode.blocks_512 = inode
             .blocks_512
@@ -685,24 +693,36 @@ fn apply_extent_tree_op(
     Ok(())
 }
 
+/// Insert a contiguous run of `count` (`1..=EXT4_INIT_MAX_LEN`) mapped logical->physical blocks
+/// into an extent-enabled inode, coalescing with adjacent extents and splitting B-tree nodes.
+pub fn insert_extent_run(
+    core: &mut Ext4Core,
+    inode: &mut Ext4DiskInode,
+    logical_block: u32,
+    phys_block: u64,
+    count: u16,
+) -> SysResult<()> {
+    debug_assert!(count >= 1 && count <= EXT4_INIT_MAX_LEN);
+    apply_extent_tree_op(
+        core,
+        inode,
+        LeafOp::InsertRun {
+            logical_block,
+            phys_block,
+            count,
+        },
+        count as u64,
+    )
+}
+
 /// Insert a single mapped logical->physical block into an extent-enabled inode.
-/// Coalesces with adjacent contiguous extents and performs full recursive B-tree node splits
-/// across arbitrary depths (`0 -> 1 -> 2 -> ... -> 5`).
 pub fn insert_extent_block(
     core: &mut Ext4Core,
     inode: &mut Ext4DiskInode,
     logical_block: u32,
     phys_block: u64,
 ) -> SysResult<()> {
-    apply_extent_tree_op(
-        core,
-        inode,
-        LeafOp::InsertBlock {
-            logical_block,
-            phys_block,
-        },
-        true,
-    )
+    insert_extent_run(core, inode, logical_block, phys_block, 1)
 }
 
 /// Convert a single logical block inside a preallocated unwritten extent into an initialized
@@ -713,7 +733,7 @@ pub fn mark_extent_block_initialized(
     inode: &mut Ext4DiskInode,
     logical_block: u32,
 ) -> SysResult<()> {
-    apply_extent_tree_op(core, inode, LeafOp::MarkInitialized { logical_block }, false)
+    apply_extent_tree_op(core, inode, LeafOp::MarkInitialized { logical_block }, 0)
 }
 
 /// If `logical_block` lies inside an unwritten leaf in `node_buf`, return the replacement leaf list.

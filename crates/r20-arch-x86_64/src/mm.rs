@@ -398,10 +398,15 @@ impl PageTableOps for X86PageTable {
         let pt_pa = self.ensure_next_table(pd_pa, pd_index(v), allow_user)?;
 
         let pte = (pa.as_u64() & PTE_ADDR_MASK) | flags_to_pte(flags, false);
-        unsafe {
-            self.table_mut(pt_pa)[pt_index(v)] = pte;
-        }
-        if self.is_active() {
+        let old_pte = unsafe {
+            let slot = &mut self.table_mut(pt_pa)[pt_index(v)];
+            let prev = *slot;
+            *slot = pte;
+            prev
+        };
+        // Per Intel SDM, non-present PTEs are never cached in the TLB; skip `read_cr3()` +
+        // `invlpg` on fresh 0 -> present demand mappings (only invalidate when replacing a live PTE).
+        if (old_pte & PTE_PRESENT) != 0 && self.is_active() {
             self.flush_tlb_page(va);
         }
         Ok(())
@@ -428,7 +433,7 @@ impl PageTableOps for X86PageTable {
         unsafe {
             self.table_mut(pd_pa)[pd_index(v)] = pde;
         }
-        if self.is_active() {
+        if (existing & PTE_PRESENT) != 0 && self.is_active() {
             self.flush_tlb_page(va);
         }
         Ok(())
@@ -564,6 +569,7 @@ impl PageTableOps for X86PageTable {
             & !((PAGE_SIZE - 1) as u64);
         let huge = HUGE_PAGE_SIZE as u64;
 
+        let active = self.is_active();
         let advance_step = |addr: u64, step: u64, limit: u64| -> u64 {
             (addr & !(step - 1))
                 .checked_add(step)
@@ -593,11 +599,13 @@ impl PageTableOps for X86PageTable {
                 if (cur & (huge - 1)) == 0 && end - cur >= huge {
                     let pa = pde & PTE_2M_ADDR_MASK;
                     let new_pde = pa | flags_to_pte(flags | PageFlags::HUGE, true);
-                    unsafe {
-                        self.table_mut(pd_pa)[pd_index(cur)] = new_pde;
-                    }
-                    if self.is_active() {
-                        self.flush_tlb_page(VirtAddr::new(cur));
+                    if new_pde != pde {
+                        unsafe {
+                            self.table_mut(pd_pa)[pd_index(cur)] = new_pde;
+                        }
+                        if active {
+                            self.flush_tlb_page(VirtAddr::new(cur));
+                        }
                     }
                     cur += huge;
                     continue;
@@ -612,11 +620,13 @@ impl PageTableOps for X86PageTable {
             if (pte & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 {
                 let pa = pte & PTE_ADDR_MASK;
                 let new_pte = pa | flags_to_pte(flags, false);
-                unsafe {
-                    self.table_mut(pt_pa)[pt_index(cur)] = new_pte;
-                }
-                if self.is_active() {
-                    self.flush_tlb_page(VirtAddr::new(cur));
+                if new_pte != pte {
+                    unsafe {
+                        self.table_mut(pt_pa)[pt_index(cur)] = new_pte;
+                    }
+                    if active {
+                        self.flush_tlb_page(VirtAddr::new(cur));
+                    }
                 }
             }
             cur += PAGE_SIZE as u64;

@@ -781,9 +781,15 @@ fn ap_stack_top(cpu_id: usize) -> u64 {
     (base + AP_STACK_SIZE as u64) & !0xFu64
 }
 
-/// Copy the real-mode AP trampoline to physical `0x7000` and start a single AP via INIT/SIPI/SIPI.
+/// Copy the real-mode AP trampoline to physical `0x7000` and start a single AP via SIPI/SIPI
+/// (optionally sending the preceding INIT IPI + reset delay when `send_init` is true).
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-fn boot_ap_by_apic_id(cpu_id: usize, target_apic_id: u32, stack_top: u64) -> bool {
+fn boot_ap_by_apic_id(
+    cpu_id: usize,
+    target_apic_id: u32,
+    stack_top: u64,
+    send_init: bool,
+) -> bool {
     let pml4_pa = BOOT_PML4_PA.load(Ordering::Acquire);
     if pml4_pa == 0 || pml4_pa >= 0x1_0000_0000 {
         return false;
@@ -817,9 +823,16 @@ fn boot_ap_by_apic_id(cpu_id: usize, target_apic_id: u32, stack_top: u64) -> boo
     core::sync::atomic::fence(Ordering::SeqCst);
     AP_BOOT_ACK.store(0, Ordering::Release);
 
-    // 1. Send INIT IPI (Assert, Edge/Level=1, Delivery Mode = 101 INIT -> 0x4500).
-    lapic_send_raw_ipi(target_apic_id, 0x0000_4500);
-    delay_us(10_000); // 10 ms per Intel MP spec
+    if send_init {
+        // 1. Send INIT IPI (Assert, Edge/Level=1, Delivery Mode = 101 INIT -> 0x4500).
+        lapic_send_raw_ipi(target_apic_id, 0x0000_4500);
+        let init_wait_us = if (cpuid(1, 0).ecx & (1 << 31)) != 0 {
+            1_000 // Hypervisor (KVM/QEMU) emulates LAPIC INIT synchronously
+        } else {
+            10_000 // Intel MP spec 10 ms reset window on physical hardware
+        };
+        delay_us(init_wait_us);
+    }
 
     // 2. Send first SIPI (Delivery Mode = 110 Startup -> 0x4600 | vector).
     lapic_send_raw_ipi(target_apic_id, 0x0000_4600 | AP_SIPI_VECTOR);
@@ -880,10 +893,22 @@ pub fn bring_up_aps() -> usize {
 
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
+        if ap_n > 0 {
+            // Send INIT IPI to all APs up front so all cores share a single reset window.
+            for &(_, apic) in &ap_list[..ap_n] {
+                lapic_send_raw_ipi(apic, 0x0000_4500);
+            }
+            let init_wait_us = if (cpuid(1, 0).ecx & (1 << 31)) != 0 {
+                1_000 // Hypervisor (KVM/QEMU) emulates LAPIC INIT synchronously
+            } else {
+                10_000 // Intel MP spec 10 ms window on bare metal
+            };
+            delay_us(init_wait_us);
+        }
         let mut online = 1usize;
         for &(cid, apic) in &ap_list[..ap_n] {
             let stack_top = ap_stack_top(cid);
-            if boot_ap_by_apic_id(cid, apic, stack_top) {
+            if boot_ap_by_apic_id(cid, apic, stack_top, false) {
                 online += 1;
             }
         }
@@ -918,7 +943,7 @@ pub fn start_cpu(cpu_id: usize, entry_pa: PhysAddr, stack_top: VirtAddr) -> SysR
         } else {
             stack_top.as_u64() & !0xFu64
         };
-        if boot_ap_by_apic_id(cpu_id, apic, sp) {
+        if boot_ap_by_apic_id(cpu_id, apic, sp, true) {
             Ok(())
         } else {
             Err(Errno::EIO)

@@ -3230,6 +3230,22 @@ impl Scheduler {
         res
     }
 
+    /// Single-pass lock-free check for the userspace return fast path (`on_user_return`):
+    /// returns `true` only if `cpu` needs preemptive rescheduling or its running task may have
+    /// pending signals, avoiding redundant `active_cpu()` / task lookups on every syscall.
+    #[inline]
+    pub fn needs_user_return_work(&self, cpu: usize) -> bool {
+        let rq = self.runqueues.cpu(cpu);
+        if rq.need_resched() && rq.can_preempt() {
+            return true;
+        }
+        let (pid, tid) = rq.current_pid_tid();
+        if tid <= 0 || pid <= 0 {
+            return false;
+        }
+        !self.fast_no_signals_for_ids(pid, tid)
+    }
+
     /// Query `rt_sigpending` (thread-directed | process-directed) for `task_id`.
     /// Lock-free (0 spinlocks) on the common case where no signals are pending for this task.
     pub fn pending_signals_for(&self, task_id: TaskId) -> SignalSet {

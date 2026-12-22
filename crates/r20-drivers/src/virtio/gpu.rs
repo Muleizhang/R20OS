@@ -456,6 +456,74 @@ impl GpuCtrlState {
         }
     }
 
+    /// Queue one nodata VirtIO-GPU control command into DMA slot `slot` without ringing the doorbell.
+    fn enqueue_nodata<Req: Copy>(&mut self, slot: usize, req: &Req) -> SysResult<(u16, usize)> {
+        const SLOT_STRIDE: usize = 64; // >= max(48, 56, 48, 24)
+        let req_off = CTRL_REQ_OFF + slot * SLOT_STRIDE;
+        let resp_off = CTRL_RESP_OFF + slot * SLOT_STRIDE;
+        unsafe {
+            core::ptr::write_volatile(self.dma.as_mut_ptr().add(req_off) as *mut Req, *req);
+            core::ptr::write_volatile(
+                self.dma.as_mut_ptr().add(resp_off) as *mut VirtioGpuCtrlHdr,
+                VirtioGpuCtrlHdr::default(),
+            );
+        }
+        let chain = [
+            DescBuf::readable(self.dma.pa_at(req_off), size_of::<Req>() as u32),
+            DescBuf::writable(
+                self.dma.pa_at(resp_off),
+                size_of::<VirtioGpuCtrlHdr>() as u32,
+            ),
+        ];
+        let head = self.ctrlq.submit_chain(&chain)?;
+        Ok((head, resp_off))
+    }
+
+    /// Ring the control queue once and wait for all `count` queued nodata commands to complete.
+    fn wait_nodata_batch(
+        &mut self,
+        transport: &dyn VirtioTransport,
+        heads: &[u16],
+        resp_offs: &[usize],
+    ) -> SysResult<()> {
+        let count = heads.len();
+        if count == 0 {
+            return Ok(());
+        }
+        transport.notify_queue(self.ctrlq.queue_idx());
+
+        let mut remaining_mask: u16 = (1u16 << count) - 1;
+        for _ in 0..50_000_000u32 {
+            while let Some((id, _len)) = self.ctrlq.pop_used() {
+                for i in 0..count {
+                    if (remaining_mask & (1u16 << i)) != 0 && heads[i] == id {
+                        remaining_mask &= !(1u16 << i);
+                        break;
+                    }
+                }
+            }
+            if remaining_mask == 0 {
+                let _ = transport.ack_interrupt();
+                for &resp_off in resp_offs.iter().take(count) {
+                    let resp = unsafe {
+                        core::ptr::read_volatile(
+                            self.dma.as_ptr().add(resp_off) as *const VirtioGpuCtrlHdr
+                        )
+                    };
+                    if resp.kind != VIRTIO_GPU_RESP_OK_NODATA {
+                        return Err(Errno::EIO);
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(hal) = r20_core::services::KernelServices::hal() {
+                hal.poll_tlb_shootdown();
+            }
+            core::hint::spin_loop();
+        }
+        Err(Errno::ETIMEDOUT)
+    }
+
     /// Submit up to 3 VirtIO-GPU 2D present commands (`TRANSFER_TO_HOST_2D`, optional
     /// `SET_SCANOUT`, and `RESOURCE_FLUSH`) in a single VirtIO doorbell kick and wait for
     /// all completions together, cutting per-frame VMEXIT roundtrips from 3 down to 1.
@@ -470,7 +538,6 @@ impl GpuCtrlState {
         transfer_rect: Option<(u32, u32, u32, u32, u64)>,
         flush_rect: Option<(u32, u32, u32, u32)>,
     ) -> SysResult<()> {
-        const SLOT_STRIDE: usize = 64; // >= max(48, 56, 48, 24)
         let mut heads = [0u16; 3];
         let mut resp_offs = [0usize; 3];
         let mut count = 0usize;
@@ -489,30 +556,9 @@ impl GpuCtrlState {
                     resource_id: res_id,
                     padding: 0,
                 };
-                let req_off = CTRL_REQ_OFF + count * SLOT_STRIDE;
-                let resp_off = CTRL_RESP_OFF + count * SLOT_STRIDE;
-                unsafe {
-                    core::ptr::write_volatile(
-                        self.dma.as_mut_ptr().add(req_off) as *mut VirtioGpuTransferToHost2d,
-                        req,
-                    );
-                    core::ptr::write_volatile(
-                        self.dma.as_mut_ptr().add(resp_off) as *mut VirtioGpuCtrlHdr,
-                        VirtioGpuCtrlHdr::default(),
-                    );
-                }
-                let chain = [
-                    DescBuf::readable(
-                        self.dma.pa_at(req_off),
-                        size_of::<VirtioGpuTransferToHost2d>() as u32,
-                    ),
-                    DescBuf::writable(
-                        self.dma.pa_at(resp_off),
-                        size_of::<VirtioGpuCtrlHdr>() as u32,
-                    ),
-                ];
-                heads[count] = self.ctrlq.submit_chain(&chain)?;
-                resp_offs[count] = resp_off;
+                let (h, ro) = self.enqueue_nodata(count, &req)?;
+                heads[count] = h;
+                resp_offs[count] = ro;
                 count += 1;
             }
         }
@@ -529,30 +575,9 @@ impl GpuCtrlState {
                 scanout_id,
                 resource_id: res_id,
             };
-            let req_off = CTRL_REQ_OFF + count * SLOT_STRIDE;
-            let resp_off = CTRL_RESP_OFF + count * SLOT_STRIDE;
-            unsafe {
-                core::ptr::write_volatile(
-                    self.dma.as_mut_ptr().add(req_off) as *mut VirtioGpuSetScanout,
-                    req,
-                );
-                core::ptr::write_volatile(
-                    self.dma.as_mut_ptr().add(resp_off) as *mut VirtioGpuCtrlHdr,
-                    VirtioGpuCtrlHdr::default(),
-                );
-            }
-            let chain = [
-                DescBuf::readable(
-                    self.dma.pa_at(req_off),
-                    size_of::<VirtioGpuSetScanout>() as u32,
-                ),
-                DescBuf::writable(
-                    self.dma.pa_at(resp_off),
-                    size_of::<VirtioGpuCtrlHdr>() as u32,
-                ),
-            ];
-            heads[count] = self.ctrlq.submit_chain(&chain)?;
-            resp_offs[count] = resp_off;
+            let (h, ro) = self.enqueue_nodata(count, &req)?;
+            heads[count] = h;
+            resp_offs[count] = ro;
             count += 1;
         }
 
@@ -569,75 +594,19 @@ impl GpuCtrlState {
                     resource_id: res_id,
                     padding: 0,
                 };
-                let req_off = CTRL_REQ_OFF + count * SLOT_STRIDE;
-                let resp_off = CTRL_RESP_OFF + count * SLOT_STRIDE;
-                unsafe {
-                    core::ptr::write_volatile(
-                        self.dma.as_mut_ptr().add(req_off) as *mut VirtioGpuResourceFlush,
-                        req,
-                    );
-                    core::ptr::write_volatile(
-                        self.dma.as_mut_ptr().add(resp_off) as *mut VirtioGpuCtrlHdr,
-                        VirtioGpuCtrlHdr::default(),
-                    );
-                }
-                let chain = [
-                    DescBuf::readable(
-                        self.dma.pa_at(req_off),
-                        size_of::<VirtioGpuResourceFlush>() as u32,
-                    ),
-                    DescBuf::writable(
-                        self.dma.pa_at(resp_off),
-                        size_of::<VirtioGpuCtrlHdr>() as u32,
-                    ),
-                ];
-                heads[count] = self.ctrlq.submit_chain(&chain)?;
-                resp_offs[count] = resp_off;
+                let (h, ro) = self.enqueue_nodata(count, &req)?;
+                heads[count] = h;
+                resp_offs[count] = ro;
                 count += 1;
             }
         }
 
-        if count == 0 {
-            return Ok(());
-        }
-
-        // Single VirtIO doorbell kick for the entire present batch.
-        transport.notify_queue(self.ctrlq.queue_idx());
-
-        let mut remaining_mask: u8 = (1u8 << count) - 1;
-        for _ in 0..50_000_000u32 {
-            while let Some((id, _len)) = self.ctrlq.pop_used() {
-                for i in 0..count {
-                    if (remaining_mask & (1u8 << i)) != 0 && heads[i] == id {
-                        remaining_mask &= !(1u8 << i);
-                        break;
-                    }
-                }
-            }
-            if remaining_mask == 0 {
-                let _ = transport.ack_interrupt();
-                for i in 0..count {
-                    let resp = unsafe {
-                        core::ptr::read_volatile(
-                            self.dma.as_ptr().add(resp_offs[i]) as *const VirtioGpuCtrlHdr
-                        )
-                    };
-                    if resp.kind != VIRTIO_GPU_RESP_OK_NODATA {
-                        return Err(Errno::EIO);
-                    }
-                }
-                return Ok(());
-            }
-            if let Some(hal) = r20_core::services::KernelServices::hal() {
-                hal.poll_tlb_shootdown();
-            }
-            core::hint::spin_loop();
-        }
-        Err(Errno::ETIMEDOUT)
+        self.wait_nodata_batch(transport, &heads[..count], &resp_offs[..count])
     }
 
-    /// Submit an optional `SET_SCANOUT` followed by up to 4 `(TRANSFER_TO_HOST_2D, RESOURCE_FLUSH)`
-    /// pairs on a single persistent scanout resource in ONE VirtIO doorbell kick.
+    /// Submit an optional `SET_SCANOUT`, up to 4 exact `TRANSFER_TO_HOST_2D` dirty rectangles,
+    /// and a single coalesced `RESOURCE_FLUSH` over their bounding box in ONE VirtIO kick
+    /// (avoiding redundant host display redraw callbacks on multi-rect frames).
     fn exec_present_multi_rect(
         &mut self,
         transport: &dyn VirtioTransport,
@@ -649,8 +618,7 @@ impl GpuCtrlState {
         need_set_scanout: bool,
         rects: &[(u32, u32, u32, u32)],
     ) -> SysResult<()> {
-        const SLOT_STRIDE: usize = 64;
-        const MAX_CMDS: usize = 12; // 1 SET_SCANOUT + up to 4*(TRANSFER+FLUSH) = 9 <= 12
+        const MAX_CMDS: usize = 6; // 1 SET_SCANOUT + up to 4 TRANSFER + 1 coalesced FLUSH
         let mut heads = [0u16; MAX_CMDS];
         let mut resp_offs = [0usize; MAX_CMDS];
         let mut count = 0usize;
@@ -667,32 +635,16 @@ impl GpuCtrlState {
                 scanout_id,
                 resource_id: res_id,
             };
-            let req_off = CTRL_REQ_OFF + count * SLOT_STRIDE;
-            let resp_off = CTRL_RESP_OFF + count * SLOT_STRIDE;
-            unsafe {
-                core::ptr::write_volatile(
-                    self.dma.as_mut_ptr().add(req_off) as *mut VirtioGpuSetScanout,
-                    req,
-                );
-                core::ptr::write_volatile(
-                    self.dma.as_mut_ptr().add(resp_off) as *mut VirtioGpuCtrlHdr,
-                    VirtioGpuCtrlHdr::default(),
-                );
-            }
-            let chain = [
-                DescBuf::readable(
-                    self.dma.pa_at(req_off),
-                    size_of::<VirtioGpuSetScanout>() as u32,
-                ),
-                DescBuf::writable(
-                    self.dma.pa_at(resp_off),
-                    size_of::<VirtioGpuCtrlHdr>() as u32,
-                ),
-            ];
-            heads[count] = self.ctrlq.submit_chain(&chain)?;
-            resp_offs[count] = resp_off;
+            let (h, ro) = self.enqueue_nodata(count, &req)?;
+            heads[count] = h;
+            resp_offs[count] = ro;
             count += 1;
         }
+
+        let mut u_x0 = u32::MAX;
+        let mut u_y0 = u32::MAX;
+        let mut u_x1 = 0u32;
+        let mut u_y1 = 0u32;
 
         for &(rx, ry, rw, rh) in rects.iter().take(4) {
             if rw == 0 || rh == 0 || count + 2 > MAX_CMDS {
@@ -711,106 +663,36 @@ impl GpuCtrlState {
                 resource_id: res_id,
                 padding: 0,
             };
-            let req_off = CTRL_REQ_OFF + count * SLOT_STRIDE;
-            let resp_off = CTRL_RESP_OFF + count * SLOT_STRIDE;
-            unsafe {
-                core::ptr::write_volatile(
-                    self.dma.as_mut_ptr().add(req_off) as *mut VirtioGpuTransferToHost2d,
-                    xfer,
-                );
-                core::ptr::write_volatile(
-                    self.dma.as_mut_ptr().add(resp_off) as *mut VirtioGpuCtrlHdr,
-                    VirtioGpuCtrlHdr::default(),
-                );
-            }
-            let xfer_chain = [
-                DescBuf::readable(
-                    self.dma.pa_at(req_off),
-                    size_of::<VirtioGpuTransferToHost2d>() as u32,
-                ),
-                DescBuf::writable(
-                    self.dma.pa_at(resp_off),
-                    size_of::<VirtioGpuCtrlHdr>() as u32,
-                ),
-            ];
-            heads[count] = self.ctrlq.submit_chain(&xfer_chain)?;
-            resp_offs[count] = resp_off;
+            let (h, ro) = self.enqueue_nodata(count, &xfer)?;
+            heads[count] = h;
+            resp_offs[count] = ro;
             count += 1;
 
+            u_x0 = u_x0.min(rx);
+            u_y0 = u_y0.min(ry);
+            u_x1 = u_x1.max(rx.saturating_add(rw));
+            u_y1 = u_y1.max(ry.saturating_add(rh));
+        }
+
+        if u_x1 > u_x0 && u_y1 > u_y0 && count < MAX_CMDS {
             let flush = VirtioGpuResourceFlush {
                 hdr: VirtioGpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_FLUSH),
                 r: VirtioGpuRect {
-                    x: rx,
-                    y: ry,
-                    width: rw,
-                    height: rh,
+                    x: u_x0,
+                    y: u_y0,
+                    width: u_x1 - u_x0,
+                    height: u_y1 - u_y0,
                 },
                 resource_id: res_id,
                 padding: 0,
             };
-            let req_off = CTRL_REQ_OFF + count * SLOT_STRIDE;
-            let resp_off = CTRL_RESP_OFF + count * SLOT_STRIDE;
-            unsafe {
-                core::ptr::write_volatile(
-                    self.dma.as_mut_ptr().add(req_off) as *mut VirtioGpuResourceFlush,
-                    flush,
-                );
-                core::ptr::write_volatile(
-                    self.dma.as_mut_ptr().add(resp_off) as *mut VirtioGpuCtrlHdr,
-                    VirtioGpuCtrlHdr::default(),
-                );
-            }
-            let flush_chain = [
-                DescBuf::readable(
-                    self.dma.pa_at(req_off),
-                    size_of::<VirtioGpuResourceFlush>() as u32,
-                ),
-                DescBuf::writable(
-                    self.dma.pa_at(resp_off),
-                    size_of::<VirtioGpuCtrlHdr>() as u32,
-                ),
-            ];
-            heads[count] = self.ctrlq.submit_chain(&flush_chain)?;
-            resp_offs[count] = resp_off;
+            let (h, ro) = self.enqueue_nodata(count, &flush)?;
+            heads[count] = h;
+            resp_offs[count] = ro;
             count += 1;
         }
 
-        if count == 0 {
-            return Ok(());
-        }
-
-        transport.notify_queue(self.ctrlq.queue_idx());
-
-        let mut remaining_mask: u16 = (1u16 << count) - 1;
-        for _ in 0..50_000_000u32 {
-            while let Some((id, _len)) = self.ctrlq.pop_used() {
-                for i in 0..count {
-                    if (remaining_mask & (1u16 << i)) != 0 && heads[i] == id {
-                        remaining_mask &= !(1u16 << i);
-                        break;
-                    }
-                }
-            }
-            if remaining_mask == 0 {
-                let _ = transport.ack_interrupt();
-                for i in 0..count {
-                    let resp = unsafe {
-                        core::ptr::read_volatile(
-                            self.dma.as_ptr().add(resp_offs[i]) as *const VirtioGpuCtrlHdr
-                        )
-                    };
-                    if resp.kind != VIRTIO_GPU_RESP_OK_NODATA {
-                        return Err(Errno::EIO);
-                    }
-                }
-                return Ok(());
-            }
-            if let Some(hal) = r20_core::services::KernelServices::hal() {
-                hal.poll_tlb_shootdown();
-            }
-            core::hint::spin_loop();
-        }
-        Err(Errno::ETIMEDOUT)
+        self.wait_nodata_batch(transport, &heads[..count], &resp_offs[..count])
     }
 
     fn exec_attach_backing(
@@ -1113,24 +995,26 @@ impl PrimaryFbBacking {
                     let words = n / 8;
                     let s64 = unsafe { core::slice::from_raw_parts(src_ptr as *const u64, words) };
                     let d64 = unsafe { core::slice::from_raw_parts_mut(dst_ptr as *mut u64, words) };
-                    for i in 0..words {
-                        if s64[i] != d64[i] {
-                            first_diff = i * 8;
-                            break;
-                        }
-                    }
-                    if first_diff != usize::MAX {
-                        let mut j = words;
-                        while j > first_diff / 8 {
-                            j -= 1;
-                            if s64[j] != d64[j] {
-                                last_diff = (j + 1) * 8;
+                    if s64 != d64 {
+                        for i in 0..words {
+                            if s64[i] != d64[i] {
+                                first_diff = i * 8;
                                 break;
                             }
                         }
-                        let start_w = first_diff / 8;
-                        let end_w = last_diff / 8;
-                        d64[start_w..end_w].copy_from_slice(&s64[start_w..end_w]);
+                        if first_diff != usize::MAX {
+                            let mut j = words;
+                            while j > first_diff / 8 {
+                                j -= 1;
+                                if s64[j] != d64[j] {
+                                    last_diff = (j + 1) * 8;
+                                    break;
+                                }
+                            }
+                            let start_w = first_diff / 8;
+                            let end_w = last_diff / 8;
+                            d64[start_w..end_w].copy_from_slice(&s64[start_w..end_w]);
+                        }
                     }
                     // Tail bytes (< 8 bytes, e.g. odd pixel width).
                     let tail_off = words * 8;

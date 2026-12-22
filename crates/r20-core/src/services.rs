@@ -163,8 +163,9 @@ static PROC_LIST_PIDS_HOOK: AtomicUsize = AtomicUsize::new(0);
 static PROC_GET_FD_HOOK: AtomicUsize = AtomicUsize::new(0);
 static DRIVER_POLL_HOOK: AtomicUsize = AtomicUsize::new(0);
 static PROCESS_EXIT_HOOK: AtomicUsize = AtomicUsize::new(0);
-static NET_POLL_PENDING: AtomicBool = AtomicBool::new(false);
-static DRIVER_POLL_PENDING: AtomicBool = AtomicBool::new(false);
+const POLL_MASK_DRIVER: u8 = 1 << 0;
+const POLL_MASK_NET: u8 = 1 << 1;
+static DEFERRED_POLL_MASK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 static DEFERRED_POLL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static REAL_EPOCH_SEC: AtomicU64 = AtomicU64::new(0);
 static VDSO_PAGE_PA_OVERRIDE: AtomicU64 = AtomicU64::new(0);
@@ -817,19 +818,19 @@ impl KernelServices {
     /// Lock-free IRQ-safe signal requesting a deferred `NetOps::poll_network()` sweep outside IRQ context.
     #[inline]
     pub fn request_net_poll() {
-        NET_POLL_PENDING.store(true, Ordering::Release);
+        DEFERRED_POLL_MASK.fetch_or(POLL_MASK_NET, Ordering::Release);
     }
 
     /// Lock-free IRQ-safe signal requesting a deferred `poll_drivers()` sweep outside IRQ context.
     #[inline]
     pub fn request_driver_poll() {
-        DRIVER_POLL_PENDING.store(true, Ordering::Release);
+        DEFERRED_POLL_MASK.fetch_or(POLL_MASK_DRIVER, Ordering::Release);
     }
 
-    /// Fast lock-free check whether any deferred network or driver poll is pending.
-    #[inline]
+    /// Fast lock-free check whether any deferred network or driver poll is pending (1 relaxed byte load).
+    #[inline(always)]
     pub fn has_pending_deferred_polls() -> bool {
-        NET_POLL_PENDING.load(Ordering::Relaxed) || DRIVER_POLL_PENDING.load(Ordering::Relaxed)
+        DEFERRED_POLL_MASK.load(Ordering::Relaxed) != 0
     }
 
     /// Service any pending deferred network/driver polls safely outside IRQ spinlocks.
@@ -852,10 +853,11 @@ impl KernelServices {
         }
         let _guard = ResetGuard;
 
-        if DRIVER_POLL_PENDING.swap(false, Ordering::AcqRel) {
+        let mask = DEFERRED_POLL_MASK.swap(0, Ordering::AcqRel);
+        if (mask & POLL_MASK_DRIVER) != 0 {
             Self::poll_drivers();
         }
-        if NET_POLL_PENDING.swap(false, Ordering::AcqRel) {
+        if (mask & POLL_MASK_NET) != 0 {
             if let Some(net) = Self::net() {
                 net.poll_network();
             }

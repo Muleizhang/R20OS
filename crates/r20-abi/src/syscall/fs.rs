@@ -45,6 +45,20 @@ use crate::usercopy::{
 /// Stack buffer threshold for zero-heap-allocation hot-path I/O syscalls.
 const STACK_IO_BUF: usize = 4096;
 
+/// Invoke `f` with a zeroed stack slice of exact length `len` (`<= STACK_IO_BUF`), avoiding
+/// zeroing unused tail bytes on small `read`/`write`/`pread`/`pwrite` syscalls.
+#[inline(always)]
+fn with_stack_io_buf<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); STACK_IO_BUF];
+    let ptr = raw.as_mut_ptr() as *mut u8;
+    // SAFETY: `len <= STACK_IO_BUF`; we initialize `[0..len)` before constructing `&mut [u8]`.
+    let slice = unsafe {
+        core::ptr::write_bytes(ptr, 0, len);
+        core::slice::from_raw_parts_mut(ptr, len)
+    };
+    f(slice)
+}
+
 #[inline]
 fn get_fd_file(fd: i32) -> SysResult<Arc<dyn FileOps>> {
     let proc = current_process();
@@ -102,12 +116,13 @@ pub fn sys_read(fd: i32, buf_ptr: usize, count: usize) -> SysResult<usize> {
     let va = VirtAddr::new(buf_ptr as u64);
     validate_user_range(va, len)?;
     if len <= STACK_IO_BUF {
-        let mut stack_buf = [0u8; STACK_IO_BUF];
-        let n = file.read(&mut stack_buf[..len])?;
-        if n > 0 {
-            copy_to_user(va, &stack_buf[..n])?;
-        }
-        return Ok(n);
+        return with_stack_io_buf(len, |buf| {
+            let n = file.read(buf)?;
+            if n > 0 {
+                copy_to_user(va, &buf[..n])?;
+            }
+            Ok(n)
+        });
     }
     let mut kbuf = vec![0u8; len];
     let n = file.read(&mut kbuf)?;
@@ -125,9 +140,10 @@ pub fn sys_write(fd: i32, buf_ptr: usize, count: usize) -> SysResult<usize> {
     let len = count.min(MAX_USER_RW_LEN);
     let va = VirtAddr::new(buf_ptr as u64);
     let res = if len <= STACK_IO_BUF {
-        let mut stack_buf = [0u8; STACK_IO_BUF];
-        copy_from_user(&mut stack_buf[..len], va)?;
-        file.write(&stack_buf[..len])
+        with_stack_io_buf(len, |buf| {
+            copy_from_user(buf, va)?;
+            file.write(buf)
+        })
     } else {
         let mut kbuf = vec![0u8; len];
         copy_from_user(&mut kbuf, va)?;
@@ -148,12 +164,13 @@ pub fn sys_pread64(fd: i32, buf_ptr: usize, count: usize, offset: i64) -> SysRes
     let va = VirtAddr::new(buf_ptr as u64);
     validate_user_range(va, len)?;
     if len <= STACK_IO_BUF {
-        let mut stack_buf = [0u8; STACK_IO_BUF];
-        let n = file.pread(offset as u64, &mut stack_buf[..len])?;
-        if n > 0 {
-            copy_to_user(va, &stack_buf[..n])?;
-        }
-        return Ok(n);
+        return with_stack_io_buf(len, |buf| {
+            let n = file.pread(offset as u64, buf)?;
+            if n > 0 {
+                copy_to_user(va, &buf[..n])?;
+            }
+            Ok(n)
+        });
     }
     let mut kbuf = vec![0u8; len];
     let n = file.pread(offset as u64, &mut kbuf)?;
@@ -174,9 +191,10 @@ pub fn sys_pwrite64(fd: i32, buf_ptr: usize, count: usize, offset: i64) -> SysRe
     let len = count.min(MAX_USER_RW_LEN);
     let va = VirtAddr::new(buf_ptr as u64);
     if len <= STACK_IO_BUF {
-        let mut stack_buf = [0u8; STACK_IO_BUF];
-        copy_from_user(&mut stack_buf[..len], va)?;
-        return file.pwrite(offset as u64, &stack_buf[..len]);
+        return with_stack_io_buf(len, |buf| {
+            copy_from_user(buf, va)?;
+            file.pwrite(offset as u64, buf)
+        });
     }
     let mut kbuf = vec![0u8; len];
     copy_from_user(&mut kbuf, va)?;
@@ -2193,11 +2211,12 @@ pub fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: i32) -> SysResult<usize
 
     // Lazily created per-call private WaitQueue (allocated ONLY when `sys_poll` must block!).
     let mut sub_state: Option<(Arc<WaitQueue>, bool)> = None;
+    let wait_start = monotonic_now_ns();
+    let mut net_fast_polls: u32 = 0;
+    let mut idle_parks: u32 = 0;
 
     loop {
-        r20_core::perf::PERF
-            .poll_loops
-            .fetch_add(1, Ordering::Relaxed);
+        r20_core::perf::inc(&r20_core::perf::PERF.poll_loops);
         let mut ready_count = probe_all(&mut pfds, &files);
         let mut hw_flags = 0u8;
         let mut min_timer_deadline: Option<u64> = None;
@@ -2213,7 +2232,8 @@ pub fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: i32) -> SysResult<usize
                 ready_count = probe_all(&mut pfds, &files);
             }
         }
-        if ready_count > 0 || timeout_ms == 0 || monotonic_now_ns() >= deadline {
+        let now = monotonic_now_ns();
+        if ready_count > 0 || timeout_ms == 0 || now >= deadline {
             for (i, pfd) in pfds.iter().enumerate() {
                 let va = base
                     .checked_add((i * size_of::<PollFd>()) as u64)
@@ -2225,6 +2245,18 @@ pub fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: i32) -> SysResult<usize
         let Some(sched) = KernelServices::sched() else {
             return Ok(0);
         };
+        if (hw_flags & r20_core::vfs_iface::POLL_HW_NET) != 0
+            && now.saturating_sub(wait_start) < 200_000
+            && net_fast_polls < 64
+        {
+            net_fast_polls += 1;
+            if (net_fast_polls & 7) == 0 {
+                sched.yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
+            continue;
+        }
         let (priv_wq, all_subscribed) = sub_state.get_or_insert_with(|| {
             let wq = Arc::new(WaitQueue::new());
             let mut all_sub = true;
@@ -2262,7 +2294,10 @@ pub fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: i32) -> SysResult<usize
             Some(td) => deadline.min(td),
             None => deadline,
         };
-        let max_quantum = if hw_flags != 0 || !*all_subscribed {
+        let max_quantum = if (hw_flags & r20_core::vfs_iface::POLL_HW_NET) != 0 {
+            idle_parks = idle_parks.saturating_add(1);
+            if idle_parks <= 4 { 250_000 } else { 1_000_000 }
+        } else if hw_flags != 0 || !*all_subscribed {
             2_000_000
         } else {
             500_000_000
@@ -2374,9 +2409,7 @@ fn do_select(
     let mut sub_state: Option<(Arc<WaitQueue>, bool)> = None;
 
     loop {
-        r20_core::perf::PERF
-            .poll_loops
-            .fetch_add(1, Ordering::Relaxed);
+        r20_core::perf::inc(&r20_core::perf::PERF.poll_loops);
         let scan_select = |r_out: &mut [u8], w_out: &mut [u8], e_out: &mut [u8]| -> usize {
             r_out.fill(0);
             w_out.fill(0);

@@ -1630,10 +1630,11 @@ impl FileOps for AbiEpoll {
         } else {
             monotonic_now_ns().saturating_add((timeout_ms as u64).saturating_mul(1_000_000))
         };
+        let wait_start = monotonic_now_ns();
+        let mut net_fast_polls: u32 = 0;
+        let mut idle_parks: u32 = 0;
         loop {
-            r20_core::perf::PERF
-                .epoll_loops
-                .fetch_add(1, Ordering::Relaxed);
+            r20_core::perf::inc(&r20_core::perf::PERF.epoll_loops);
             let n = self.poll_into(out);
             if n > 0 {
                 return Ok(n);
@@ -1646,9 +1647,7 @@ impl FileOps for AbiEpoll {
                     return Ok(n);
                 }
             }
-            r20_core::perf::PERF
-                .epoll_empty_loops
-                .fetch_add(1, Ordering::Relaxed);
+            r20_core::perf::inc(&r20_core::perf::PERF.epoll_empty_loops);
             let now = monotonic_now_ns();
             if timeout_ms == 0 || now >= deadline {
                 return Ok(0);
@@ -1656,6 +1655,20 @@ impl FileOps for AbiEpoll {
             let Some(sched) = KernelServices::sched() else {
                 return Ok(0);
             };
+            // Adaptive NAPI-style low-latency poll window (~200 us) for active network sockets
+            // before parking, eliminating 1-2 ms timer-tick stalls during SLIRP/TLS downloads.
+            if (hw_flags & POLL_HW_NET) != 0
+                && now.saturating_sub(wait_start) < 200_000
+                && net_fast_polls < 64
+            {
+                net_fast_polls += 1;
+                if (net_fast_polls & 7) == 0 {
+                    sched.yield_now();
+                } else {
+                    core::hint::spin_loop();
+                }
+                continue;
+            }
             let wq: &WaitQueue = if all_subscribed {
                 &self.wake_wq
             } else {
@@ -1678,7 +1691,10 @@ impl FileOps for AbiEpoll {
                 Some(td) => deadline.min(td),
                 None => deadline,
             };
-            let max_quantum = if hw_flags != 0 || !all_subscribed {
+            let max_quantum = if (hw_flags & POLL_HW_NET) != 0 {
+                idle_parks = idle_parks.saturating_add(1);
+                if idle_parks <= 4 { 250_000 } else { 1_000_000 }
+            } else if hw_flags != 0 || !all_subscribed {
                 2_000_000
             } else {
                 500_000_000

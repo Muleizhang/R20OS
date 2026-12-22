@@ -35,6 +35,11 @@ pub trait NetDevice: Send + Sync {
     fn num_queues(&self) -> usize {
         1
     }
+    /// Fast lock-free hint returning `true` if any hardware RX queue may have completed frames
+    /// ready to drain (allows `poll_devices_throttled` to skip backoff when RX data is waiting).
+    fn has_rx_ready(&self) -> bool {
+        true
+    }
     /// Poll receive queue `queue` for the next Ethernet frame, copying into `buf`.
     /// Returns `Ok(Some(len))` if a frame was received, `Ok(None)` if no frame is pending.
     fn rx_poll(&self, queue: usize, buf: &mut [u8]) -> SysResult<Option<usize>>;

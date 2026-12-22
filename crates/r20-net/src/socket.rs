@@ -100,7 +100,7 @@ pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
 
 /// Bounded NAPI RX polling budget per NIC queue per `poll_devices()` invocation.
-pub const NAPI_POLL_BUDGET: usize = 64;
+pub const NAPI_POLL_BUDGET: usize = 256;
 /// Maximum Ethernet frames buffered in TX retry queue during momentary VirtIO-Net TX ring saturation.
 const TX_RETRY_MAX_FRAMES: usize = 256;
 
@@ -823,10 +823,26 @@ impl NetStack {
         }
     }
 
+    /// Lock-free check whether any active external NIC currently reports pending RX frames.
+    fn any_nic_rx_ready(&self) -> bool {
+        let mut stack_devs: [Option<Arc<dyn NetDevice>>; 4] = [None, None, None, None];
+        let mut overflow_devs = Vec::new();
+        let stack_len = self.collect_active_devices(&mut stack_devs, &mut overflow_devs);
+        stack_devs[..stack_len]
+            .iter()
+            .flatten()
+            .chain(overflow_devs.iter())
+            .any(|dev| dev.has_rx_ready())
+    }
+
     /// Throttled wrapper used by per-socket `poll()` so scanning 30 watched sockets in one
-    /// `epoll_wait`/`poll` sweep doesn't redundantly hammer NIC rings 30 times within 150 us.
+    /// `epoll_wait`/`poll` sweep doesn't redundantly hammer NIC rings 30 times within 150 us,
+    /// while NEVER throttling when a VirtIO-Net RX ring actually has completed frames waiting.
     pub fn poll_devices_throttled(self: &Arc<Self>) -> usize {
-        if !self.use_manual_clock.load(Ordering::Relaxed) && self.loopback.is_empty() {
+        if !self.use_manual_clock.load(Ordering::Relaxed)
+            && self.loopback.is_empty()
+            && !self.any_nic_rx_ready()
+        {
             let now = self.now_ns();
             let last = self.last_poll_done_ns.load(Ordering::Relaxed);
             if last != 0 && now.saturating_sub(last) < 150_000 {
@@ -861,10 +877,8 @@ impl NetStack {
         }
         let _active_guard = PollActiveGuard(&self.poll_active);
 
-        let t0 = r20_core::perf::ticks_now();
-        r20_core::perf::PERF
-            .net_poll_calls
-            .fetch_add(1, Ordering::Relaxed);
+        let t0 = r20_core::perf::ticks_if_enabled();
+        r20_core::perf::inc(&r20_core::perf::PERF.net_poll_calls);
         let _ = self.drain_tx_retry();
         let mut processed = if !self.loopback.is_empty() {
             self.drain_loopback()
@@ -876,24 +890,32 @@ impl NetStack {
         let mut overflow_devs = Vec::new();
         let stack_len = self.collect_active_devices(&mut stack_devs, &mut overflow_devs);
         if stack_len > 0 || !overflow_devs.is_empty() {
-            let mut nic_rx = 0usize;
-            self.in_rx_batch.store(true, Ordering::Release);
-            for dev in stack_devs[..stack_len]
-                .iter()
-                .flatten()
-                .chain(overflow_devs.iter())
-            {
-                let num_q = dev.num_queues().max(1);
-                for q in 0..num_q {
-                    nic_rx += dev.rx_poll_batch(q, NAPI_POLL_BUDGET, &mut |frame| {
-                        self.rx_eth_frame(frame);
-                    });
+            for _pass in 0..2 {
+                let mut nic_rx = 0usize;
+                self.in_rx_batch.store(true, Ordering::Release);
+                for dev in stack_devs[..stack_len]
+                    .iter()
+                    .flatten()
+                    .chain(overflow_devs.iter())
+                {
+                    if !dev.has_rx_ready() {
+                        continue;
+                    }
+                    let num_q = dev.num_queues().max(1);
+                    for q in 0..num_q {
+                        nic_rx += dev.rx_poll_batch(q, NAPI_POLL_BUDGET, &mut |frame| {
+                            self.rx_eth_frame(frame);
+                        });
+                    }
                 }
-            }
-            self.in_rx_batch.store(false, Ordering::Release);
-            processed += nic_rx;
-            if nic_rx > 0 && self.tcp.has_pending_acks() {
-                self.tcp.flush_pending_acks(self);
+                self.in_rx_batch.store(false, Ordering::Release);
+                processed += nic_rx;
+                if nic_rx > 0 && self.tcp.has_pending_acks() {
+                    self.tcp.flush_pending_acks(self);
+                }
+                if nic_rx == 0 {
+                    break;
+                }
             }
         }
 
@@ -937,9 +959,7 @@ impl NetStack {
         }
         let _ = self.drain_tx_retry();
         self.last_poll_done_ns.store(now_ns, Ordering::Release);
-        r20_core::perf::PERF
-            .net_poll_ticks
-            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+        r20_core::perf::add_ticks(&r20_core::perf::PERF.net_poll_ticks, t0);
         processed
     }
 

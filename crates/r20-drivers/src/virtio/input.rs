@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU16, Ordering};
 
 use r20_core::dev_iface::{
     InputDevice, InputEvent, InputSysfsCaps, EV_ABS, EV_KEY, EV_REL, EV_SYN,
@@ -53,6 +53,8 @@ const _: () = assert!(size_of::<VirtioInputEvent>() == 8);
 const EVENT_QUEUE_SIZE: u16 = 256;
 const EVENT_STRIDE: usize = 16; // 16-byte aligned slot per 8-byte VirtioInputEvent
 
+const INPUT_POLL_STACK_CAP: usize = 64;
+
 struct InputEventQueue {
     vq: VirtQueue,
     dma: DmaBuffer,
@@ -87,29 +89,44 @@ impl InputEventQueue {
         Ok(())
     }
 
-    fn poll_batch(&mut self, transport: &dyn VirtioTransport, budget: usize, out: &mut Vec<VirtioInputEvent>) -> usize {
-        let mut repost = Vec::new();
+    fn poll_batch(
+        &mut self,
+        transport: &dyn VirtioTransport,
+        budget: usize,
+        out: &mut [VirtioInputEvent; INPUT_POLL_STACK_CAP],
+    ) -> usize {
+        let max_ev = budget.min(INPUT_POLL_STACK_CAP);
+        let mut out_len = 0usize;
+        let mut repost = [0usize; INPUT_POLL_STACK_CAP];
+        let mut repost_len = 0usize;
         let dma_ptr = self.dma.as_ptr();
         let head_to_slot = &self.head_to_slot;
 
-        let res = self.vq.poll_used_napi(transport, budget, |head, _len| {
+        let res = self.vq.poll_used_napi(transport, max_ev, |head, _len| {
             let slot = head_to_slot[head as usize] as usize;
             let ev = unsafe {
                 core::ptr::read_volatile(
                     dma_ptr.add(slot * EVENT_STRIDE) as *const VirtioInputEvent
                 )
             };
-            out.push(ev);
-            repost.push(slot);
+            if out_len < INPUT_POLL_STACK_CAP {
+                out[out_len] = ev;
+                out_len += 1;
+            }
+            if repost_len < INPUT_POLL_STACK_CAP {
+                repost[repost_len] = slot;
+                repost_len += 1;
+            }
         });
 
-        if !repost.is_empty() {
-            for slot in repost {
+        if repost_len > 0 {
+            for &slot in &repost[..repost_len] {
                 let _ = self.post_slot(slot);
             }
             transport.notify_queue(self.vq.queue_idx());
         }
-        res.processed
+        debug_assert_eq!(out_len, res.processed);
+        out_len
     }
 }
 
@@ -117,9 +134,15 @@ impl InputEventQueue {
 pub struct VirtioInput {
     transport: Arc<dyn VirtioTransport>,
     eventq: IrqSpinLock<InputEventQueue>,
+    used_idx_ptr: *const u16,
+    last_used_shadow: AtomicU16,
     _statusq: Option<IrqSpinLock<VirtQueue>>,
     evdev: Arc<EvdevDevice>,
 }
+
+// SAFETY: `used_idx_ptr` points into the pinned DMA ring owned by `eventq` for the full lifetime of `VirtioInput`.
+unsafe impl Send for VirtioInput {}
+unsafe impl Sync for VirtioInput {}
 
 impl VirtioInput {
     /// Query `virtio_input_config` for `(select, subsel)` and return the raw payload bytes.
@@ -230,6 +253,8 @@ impl VirtioInput {
         let _features = transport.negotiate_features(0)?;
         let caps = Self::probe_caps(transport.as_ref(), minor);
         let eventq = InputEventQueue::new(transport.as_ref())?;
+        let used_idx_ptr = eventq.vq.used_idx_ptr_raw();
+        let last_used_init = eventq.vq.last_used_idx();
         let statusq = VirtQueue::new(transport.as_ref(), 1, 16)
             .ok()
             .map(|q| IrqSpinLock::with_rank(q, LockRank::Driver));
@@ -241,6 +266,8 @@ impl VirtioInput {
         let dev = Arc::new(Self {
             transport,
             eventq: IrqSpinLock::with_rank(eventq, LockRank::Driver),
+            used_idx_ptr,
+            last_used_shadow: AtomicU16::new(last_used_init),
             _statusq: statusq,
             evdev: evdev.clone(),
         });
@@ -261,28 +288,35 @@ impl VirtioInput {
 
     /// Drain up to `budget` completed events from the VirtIO `eventq` into the attached `EvdevDevice`.
     pub fn poll_events(&self, budget: usize) -> usize {
-        let t0 = r20_core::perf::ticks_now();
-        r20_core::perf::PERF
-            .input_poll_calls
-            .fetch_add(1, Ordering::Relaxed);
-        let mut raw_events = Vec::new();
-        let processed = {
-            let mut eq = self.eventq.lock();
-            if !eq.vq.has_used() {
-                r20_core::perf::PERF
-                    .input_poll_ticks
-                    .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
-                return 0;
+        // Lock-free fast check: skip `IrqSpinLock` completely when the hardware Used ring is idle.
+        let used_idx = unsafe { core::ptr::read_volatile(self.used_idx_ptr) };
+        if used_idx == self.last_used_shadow.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let t0 = r20_core::perf::ticks_if_enabled();
+        r20_core::perf::inc(&r20_core::perf::PERF.input_poll_calls);
+        let mut total = 0usize;
+        let mut raw_buf = [VirtioInputEvent::default(); INPUT_POLL_STACK_CAP];
+        while total < budget {
+            let want = (budget - total).min(INPUT_POLL_STACK_CAP);
+            let n = {
+                let mut eq = self.eventq.lock();
+                if !eq.vq.has_used() {
+                    self.last_used_shadow
+                        .store(eq.vq.last_used_idx(), Ordering::Release);
+                    break;
+                }
+                let count = eq.poll_batch(self.transport.as_ref(), want, &mut raw_buf);
+                self.last_used_shadow
+                    .store(eq.vq.last_used_idx(), Ordering::Release);
+                count
+            };
+            if n == 0 {
+                break;
             }
-            eq.poll_batch(self.transport.as_ref(), budget, &mut raw_events)
-        };
-
-        if !raw_events.is_empty() {
-            r20_core::perf::PERF
-                .input_events
-                .fetch_add(raw_events.len() as u64, Ordering::Relaxed);
+            r20_core::perf::add(&r20_core::perf::PERF.input_events, n as u64);
             let (tv_sec, tv_usec) = current_timeval_for_clock(self.evdev.clock_id());
-            for raw in raw_events {
+            for &raw in &raw_buf[..n] {
                 self.evdev.push_event(InputEvent {
                     tv_sec,
                     tv_usec,
@@ -291,12 +325,16 @@ impl VirtioInput {
                     value: raw.value as i32,
                 });
             }
+            total += n;
+            if n < want {
+                break;
+            }
+        }
+        if total > 0 {
             r20_core::services::KernelServices::notify_io_event();
         }
-        r20_core::perf::PERF
-            .input_poll_ticks
-            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
-        processed
+        r20_core::perf::add_ticks(&r20_core::perf::PERF.input_poll_ticks, t0);
+        total
     }
 }
 

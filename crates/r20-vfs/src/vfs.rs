@@ -15,7 +15,7 @@ use r20_core::sync::{LockRank, RwSpinLock};
 use r20_core::time::ClockId;
 use r20_core::vfs_iface::{FileMode, FileOps, InodeOps, KStat, KStatFs, OpenFlags, VfsOps};
 
-use crate::dcache::Dcache;
+use crate::dcache::{Dcache, DcacheKind};
 use crate::epoll::{EpollFile, EventFd, TimerFd};
 use crate::ext4::Ext4Fs;
 use crate::fat32::Fat32Fs;
@@ -362,6 +362,153 @@ impl Vfs {
         Ok((cur_mount_id, cur_inode))
     }
 
+    /// Zero-allocation fast path for resolving clean paths (no `.`, `..`, `//`, trailing `/`,
+    /// or traversed symlinks). Performs a single `MountTable` lookup and walks components via
+    /// `Dcache` without allocating `String`/`Vec`/`VecDeque` or calling `stat()` on intermediate
+    /// directories for root (`uid == 0`). Returns `None` to delegate complex paths to `resolve_path`.
+    fn resolve_inode_fast(
+        &self,
+        cwd: &str,
+        path: &str,
+        follow_final_symlink: bool,
+        uid: u32,
+        gid: u32,
+    ) -> Option<SysResult<(u64, Arc<dyn InodeOps>)>> {
+        if path.is_empty() || path.len() > PATH_MAX {
+            return None;
+        }
+        // Build clean absolute path into a stack buffer when relative (zero heap allocs).
+        let mut stack_buf = [0u8; 256];
+        let abs_path: &str = if path.starts_with('/') {
+            path
+        } else {
+            let base = if cwd.is_empty() { "/" } else { cwd };
+            if !base.starts_with('/') {
+                return None;
+            }
+            let need_sep = !base.ends_with('/');
+            let total = base.len() + usize::from(need_sep) + path.len();
+            if total > stack_buf.len() {
+                return None;
+            }
+            stack_buf[..base.len()].copy_from_slice(base.as_bytes());
+            let mut pos = base.len();
+            if need_sep {
+                stack_buf[pos] = b'/';
+                pos += 1;
+            }
+            stack_buf[pos..pos + path.len()].copy_from_slice(path.as_bytes());
+            core::str::from_utf8(&stack_buf[..total]).ok()?
+        };
+
+        // Reject trailing slash (except "/"), "//", ".", or ".." so `resolve_path` handles them.
+        if abs_path.len() > 1 && abs_path.ends_with('/') {
+            return None;
+        }
+        let bytes = abs_path.as_bytes();
+        let mut prev_slash = false;
+        for &b in bytes {
+            if b == b'/' {
+                if prev_slash {
+                    return None;
+                }
+                prev_slash = true;
+            } else {
+                prev_slash = false;
+            }
+        }
+        for comp in abs_path.split('/').skip(1) {
+            if comp.is_empty() || comp == "." || comp == ".." {
+                return None;
+            }
+        }
+
+        let mount_gen = self.mounts.generation();
+        let (mount_id, cacheable, mut cur_inode, rel) = self.mounts.resolve_clean_mount(abs_path)?;
+        if rel.is_empty() {
+            return Some(Ok((mount_id, cur_inode)));
+        }
+
+        let mut iter = rel.split('/').peekable();
+        let mut cur_known_dir = true; // mount root is always a directory
+        while let Some(comp) = iter.next() {
+            let is_last = iter.peek().is_none();
+
+            if uid != 0 || !cur_known_dir {
+                let cur_st = match cur_inode.stat() {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e)),
+                };
+                if !FileMode::new(cur_st.st_mode).is_dir() {
+                    return Some(Err(Errno::ENOTDIR));
+                }
+                if let Err(e) = Self::check_permission(&cur_st, false, false, true, uid, gid) {
+                    return Some(Err(e));
+                }
+            }
+
+            let parent_ino = cur_inode.ino();
+            let (child, mut kind) = if cacheable {
+                if let Some(hit) = self.dcache.get_with_kind(mount_id, parent_ino, comp, mount_gen) {
+                    hit
+                } else {
+                    let looked = match cur_inode.lookup(comp) {
+                        Ok(n) => n,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let st = match looked.stat() {
+                        Ok(s) => s,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let fm = FileMode::new(st.st_mode);
+                    let k = DcacheKind {
+                        known: true,
+                        is_dir: fm.is_dir(),
+                        is_symlink: fm.is_symlink(),
+                    };
+                    self.dcache.insert_with_kind(
+                        mount_id,
+                        parent_ino,
+                        comp,
+                        mount_gen,
+                        Arc::clone(&looked),
+                        k,
+                    );
+                    (looked, k)
+                }
+            } else {
+                let looked = match cur_inode.lookup(comp) {
+                    Ok(n) => n,
+                    Err(e) => return Some(Err(e)),
+                };
+                (looked, DcacheKind::default())
+            };
+
+            if !kind.known {
+                let st = match child.stat() {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e)),
+                };
+                let fm = FileMode::new(st.st_mode);
+                kind = DcacheKind {
+                    known: true,
+                    is_dir: fm.is_dir(),
+                    is_symlink: fm.is_symlink(),
+                };
+            }
+
+            if kind.is_symlink && (!is_last || follow_final_symlink) {
+                // Delegate symlink expansion & `/proc/<pid>/fd/<n>` magic links to `resolve_path`.
+                return None;
+            }
+
+            cur_inode = child;
+            cur_known_dir = kind.is_dir;
+        }
+
+        Some(Ok((mount_id, cur_inode)))
+    }
+
     /// Full path resolution supporting symlinks (loop limit 40), `..` across mounts, trailing
     /// slashes, and POSIX directory-traverse permission checks.
     pub fn resolve_path(
@@ -580,7 +727,27 @@ impl Vfs {
         if leaf.is_empty() || leaf == "." || leaf == ".." {
             return Err(Errno::EINVAL);
         }
-        let parent = self.resolve_path(cwd, parent_path, true, uid, gid)?;
+        let parent = if let Some(fast_res) = self.resolve_inode_fast(cwd, parent_path, true, uid, gid)
+        {
+            let (mount_id, inode) = fast_res?;
+            let canonical_path = if parent_path.starts_with('/') {
+                String::from(parent_path)
+            } else {
+                let base = if cwd.is_empty() { "/" } else { cwd };
+                if base.ends_with('/') {
+                    alloc::format!("{}{}", base, parent_path)
+                } else {
+                    alloc::format!("{}/{}", base, parent_path)
+                }
+            };
+            ResolvedPath {
+                inode,
+                canonical_path,
+                mount_id,
+            }
+        } else {
+            self.resolve_path(cwd, parent_path, true, uid, gid)?
+        };
         let pst = parent.inode.stat()?;
         if !FileMode::new(pst.st_mode).is_dir() {
             return Err(Errno::ENOTDIR);
@@ -591,11 +758,14 @@ impl Vfs {
 
     /// POSIX `access(path, mode)` permission check for explicit `(uid, gid)`.
     pub fn access_as(&self, cwd: &str, path: &str, amode: u32, uid: u32, gid: u32) -> SysResult<()> {
-        let resolved = self.resolve_path(cwd, path, true, uid, gid)?;
+        let inode = match self.resolve_inode_fast(cwd, path, true, uid, gid) {
+            Some(res) => res?.1,
+            None => self.resolve_path(cwd, path, true, uid, gid)?.inode,
+        };
         if amode == F_OK {
             return Ok(());
         }
-        let st = resolved.inode.stat()?;
+        let st = inode.stat()?;
         Self::check_permission(
             &st,
             (amode & R_OK) != 0,
@@ -620,12 +790,18 @@ impl Vfs {
         let want_creat = flags.contains(OpenFlags::O_CREAT);
         let want_excl = flags.contains(OpenFlags::O_EXCL);
 
-        let inode = match self.resolve_path(cwd, path, follow, uid, gid) {
-            Ok(resolved) => {
+        let resolved_res = match self.resolve_inode_fast(cwd, path, follow, uid, gid) {
+            Some(res) => res.map(|(_, n)| n),
+            None => self
+                .resolve_path(cwd, path, follow, uid, gid)
+                .map(|r| r.inode),
+        };
+        let inode = match resolved_res {
+            Ok(node) => {
                 if want_creat && want_excl {
                     return Err(Errno::EEXIST);
                 }
-                let st = resolved.inode.stat()?;
+                let st = node.stat()?;
                 let fmode = FileMode::new(st.st_mode);
                 if flags.contains(OpenFlags::O_NOFOLLOW) && fmode.is_symlink() {
                     return Err(Errno::ELOOP);
@@ -646,7 +822,7 @@ impl Vfs {
                         gid,
                     )?;
                 }
-                resolved.inode
+                node
             }
             Err(Errno::ENOENT) if want_creat => {
                 if path.ends_with('/') {
@@ -701,9 +877,11 @@ impl VfsOps for Vfs {
 
     fn stat(&self, cwd: &str, path: &str, follow_symlinks: bool) -> SysResult<KStat> {
         let (uid, gid) = Self::current_creds();
-        self.resolve_path(cwd, path, follow_symlinks, uid, gid)?
-            .inode
-            .stat()
+        let inode = match self.resolve_inode_fast(cwd, path, follow_symlinks, uid, gid) {
+            Some(res) => res?.1,
+            None => self.resolve_path(cwd, path, follow_symlinks, uid, gid)?.inode,
+        };
+        inode.stat()
     }
 
     fn mkdir(&self, cwd: &str, path: &str, mode: FileMode) -> SysResult<()> {

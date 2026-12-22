@@ -10,6 +10,7 @@
 //! - Full VFS `InodeOps` & `FileOps` support: read, write, create, mkdir, unlink, rmdir, rename,
 //!   symlink, readlink, link, chmod, chown, truncate, readdir, sync, mmap_frame.
 
+mod cache;
 pub mod checksum;
 pub mod dir;
 pub mod extent;
@@ -38,14 +39,15 @@ use r20_core::vfs_iface::{
 use crate::frame_buf::{alloc_page_frame, read_frame_bytes, write_frame_bytes, zero_frame_bytes};
 use crate::mount::{MountedFsOps, EXT4_SUPER_MAGIC};
 
+use self::cache::ClockCache;
 use self::checksum::bitmap_checksum;
 use self::dir::{
     dir_add_entry, dir_init_empty, dir_is_empty, dir_lookup, dir_readdir, dir_remove_entry,
     dir_update_entry, mode_to_ext4_ft, EXT4_FT_DIR, EXT4_FT_SYMLINK,
 };
 use self::extent::{
-    insert_extent_block, lookup_block, lookup_extent_run, mark_extent_block_initialized,
-    truncate_extents,
+    insert_extent_block, insert_extent_run, lookup_block, lookup_extent_run,
+    mark_extent_block_initialized, truncate_extents,
 };
 use self::inode::{Ext4DiskInode, EXT4_EXTENTS_FL};
 use self::superblock::{
@@ -57,10 +59,12 @@ static NEXT_EXT4_DEV: AtomicU64 = AtomicU64::new(1000);
 const DEFAULT_CLEAN_CACHE_BLOCKS: usize = 4096;
 const DEFAULT_MMAP_CACHE_PAGES: usize = 4096;
 const MAX_INODE_CACHE_ENTRIES: usize = 16_384;
-/// Flush dirty buffers automatically once buffered dirty blocks reach ~8 MiB (2048 x 4 KiB).
+/// Default dirty flush threshold (~8 MiB on compact RAM / tests; scaled up on multi-GiB guests).
 const DIRTY_FLUSH_THRESHOLD_BLOCKS: usize = 2048;
-/// Max contiguous blocks read/written in a single VirtIO-Blk request (256 KiB for 4 KiB blocks).
-const MAX_IO_RUN_BLOCKS: usize = 64;
+/// Max contiguous blocks read/written in a single VirtIO-Blk request (1 MiB for 4 KiB blocks).
+const MAX_IO_RUN_BLOCKS: usize = 256;
+/// Sequential cold-read readahead window (256 KiB = 64 x 4 KiB blocks).
+const COLD_READAHEAD_BLOCKS: u32 = 64;
 /// Max contiguous pages prefetched on an ext4 `mmap_frame` miss (64 KiB fault-around window).
 const MMAP_READAHEAD_PAGES: u32 = 16;
 
@@ -71,18 +75,21 @@ pub struct Ext4Core {
     pub(crate) groups: Vec<Ext4GroupDesc>,
     data_dirty: BTreeMap<u64, Vec<u8>>,
     meta_dirty: BTreeMap<u64, Vec<u8>>,
-    clean_cache: BTreeMap<u64, (u64, Arc<Vec<u8>>)>,
-    clean_lru: BTreeSet<(u64, u64)>,
+    clean_cache: ClockCache<u64, Arc<Vec<u8>>>,
     max_clean_blocks: usize,
-    cache_clock: u64,
-    mmap_cache: BTreeMap<(u32, u64), (u64, FrameRef)>,
-    mmap_lru: BTreeSet<(u64, u32, u64)>,
+    mmap_cache: ClockCache<(u32, u64), FrameRef>,
     mmap_writable: BTreeSet<(u32, u64)>,
-    max_mmap_pages: usize,
     inode_cache: BTreeMap<u32, Ext4DiskInode>,
     open_counts: BTreeMap<u32, usize>,
     sb_dirty: bool,
     dirty_groups: Vec<bool>,
+    dirty_bbm_csum: Vec<bool>,
+    dirty_ibm_csum: Vec<bool>,
+    next_blk_hint: Vec<usize>,
+    next_ino_hint: Vec<usize>,
+    dirty_flush_threshold: usize,
+    last_read_ino: u32,
+    last_read_end_blk: u32,
 }
 
 impl Ext4Core {
@@ -133,54 +140,41 @@ impl Ext4Core {
         Ok(())
     }
 
-    fn next_cache_tick(&mut self) -> u64 {
-        self.cache_clock = self.cache_clock.wrapping_add(1);
-        self.cache_clock
-    }
-
+    #[inline]
     fn clean_cache_get_shared(&mut self, blk: u64) -> Option<Arc<Vec<u8>>> {
-        let now = self.next_cache_tick();
-        if let Some((tick, data)) = self.clean_cache.get_mut(&blk) {
-            let old = *tick;
-            *tick = now;
-            let out = Arc::clone(data);
-            self.clean_lru.remove(&(old, blk));
-            self.clean_lru.insert((now, blk));
-            return Some(out);
-        }
-        None
+        self.clean_cache.get(blk).map(Arc::clone)
     }
 
+    #[inline]
     fn clean_cache_insert_shared(&mut self, blk: u64, data: Arc<Vec<u8>>) {
-        if let Some((old_tick, _)) = self.clean_cache.remove(&blk) {
-            self.clean_lru.remove(&(old_tick, blk));
-        }
-        while self.clean_cache.len() >= self.max_clean_blocks {
-            if let Some(&(evict_tick, evict_blk)) = self.clean_lru.iter().next() {
-                self.clean_lru.remove(&(evict_tick, evict_blk));
-                self.clean_cache.remove(&evict_blk);
-            } else {
-                break;
-            }
-        }
-        let now = self.next_cache_tick();
-        self.clean_cache.insert(blk, (now, data));
-        self.clean_lru.insert((now, blk));
+        self.clean_cache.insert(blk, data);
     }
 
+    #[inline]
     fn clean_cache_insert(&mut self, blk: u64, data: Vec<u8>) {
-        self.clean_cache_insert_shared(blk, Arc::new(data));
+        self.clean_cache.insert(blk, Arc::new(data));
     }
 
+    #[inline]
     fn clean_cache_remove(&mut self, blk: u64) {
-        if let Some((old_tick, _)) = self.clean_cache.remove(&blk) {
-            self.clean_lru.remove(&(old_tick, blk));
+        let _ = self.clean_cache.remove(blk);
+    }
+
+    /// Ensure metadata block `blk` is staged in `self.meta_dirty` and return a mutable slice
+    /// directly inside the dirty map (zero 4 KiB clones when already dirty).
+    fn ensure_meta_dirty_mut(&mut self, blk: u64) -> SysResult<&mut Vec<u8>> {
+        if !self.meta_dirty.contains_key(&blk) {
+            let loaded = self.read_block(blk)?;
+            self.clean_cache_remove(blk);
+            self.data_dirty.remove(&blk);
+            self.meta_dirty.insert(blk, loaded);
         }
+        Ok(self.meta_dirty.get_mut(&blk).unwrap())
     }
 
     /// Write back a single writable cached mmap page if its contents differ from the file.
     fn writeback_mmap_page(&mut self, ino: u32, page_offset: u64) -> SysResult<()> {
-        let Some((_, frame)) = self.mmap_cache.get(&(ino, page_offset)) else {
+        let Some(frame) = self.mmap_cache.peek((ino, page_offset)) else {
             return Ok(());
         };
         let frame = frame.clone();
@@ -239,23 +233,15 @@ impl Ext4Core {
         writable: bool,
     ) {
         let key = (ino, page_offset);
-        if let Some((old_tick, _)) = self.mmap_cache.remove(&key) {
-            self.mmap_lru.remove(&(old_tick, ino, page_offset));
-        }
-        while self.mmap_cache.len() >= self.max_mmap_pages {
-            if let Some(&(ev_tick, ev_ino, ev_page)) = self.mmap_lru.iter().next() {
-                if self.mmap_writable.remove(&(ev_ino, ev_page)) {
+        if !self.mmap_cache.contains_key(key) {
+            if let Some(ev_key @ (ev_ino, ev_page)) = self.mmap_cache.pick_evict_victim() {
+                if self.mmap_writable.remove(&ev_key) {
                     let _ = self.writeback_mmap_page(ev_ino, ev_page);
                 }
-                self.mmap_lru.remove(&(ev_tick, ev_ino, ev_page));
-                self.mmap_cache.remove(&(ev_ino, ev_page));
-            } else {
-                break;
+                let _ = self.mmap_cache.remove(ev_key);
             }
         }
-        let now = self.next_cache_tick();
-        self.mmap_cache.insert(key, (now, frame));
-        self.mmap_lru.insert((now, ino, page_offset));
+        self.mmap_cache.insert(key, frame);
         if writable {
             self.mmap_writable.insert(key);
         }
@@ -268,26 +254,16 @@ impl Ext4Core {
         writable: bool,
     ) -> SysResult<FrameRef> {
         let key = (ino, page_offset);
-        if let Some((tick, frame)) = self.mmap_cache.get_mut(&key) {
-            r20_core::perf::PERF
-                .ext4_mmap_hits
-                .fetch_add(1, Ordering::Relaxed);
-            let old = *tick;
+        if let Some(frame) = self.mmap_cache.get(key) {
+            r20_core::perf::inc(&r20_core::perf::PERF.ext4_mmap_hits);
             let frame_clone = frame.clone();
-            let now = self.cache_clock.wrapping_add(1);
-            self.cache_clock = now;
-            *tick = now;
-            self.mmap_lru.remove(&(old, ino, page_offset));
-            self.mmap_lru.insert((now, ino, page_offset));
             if writable {
                 self.mmap_writable.insert(key);
             }
             return Ok(frame_clone);
         }
 
-        r20_core::perf::PERF
-            .ext4_mmap_misses
-            .fetch_add(1, Ordering::Relaxed);
+        r20_core::perf::inc(&r20_core::perf::PERF.ext4_mmap_misses);
         let byte_off = page_offset
             .checked_mul(PAGE_SIZE as u64)
             .ok_or(Errno::EINVAL)?;
@@ -316,7 +292,7 @@ impl Ext4Core {
                     // Stop read-ahead at the first page already resident in `mmap_cache`.
                     let mut run_len = raw_run as usize;
                     for k in 1..run_len {
-                        if self.mmap_cache.contains_key(&(ino, page_offset + k as u64)) {
+                        if self.mmap_cache.contains_key((ino, page_offset + k as u64)) {
                             run_len = k;
                             break;
                         }
@@ -336,9 +312,7 @@ impl Ext4Core {
                             };
 
                         if let Some(blk) = cached_slice {
-                            r20_core::perf::PERF
-                                .ext4_blk_hits
-                                .fetch_add(1, Ordering::Relaxed);
+                            r20_core::perf::inc(&r20_core::perf::PERF.ext4_blk_hits);
                             let pg = page_offset + idx as u64;
                             let pg_off = pg * PAGE_SIZE as u64;
                             let copy_len =
@@ -359,7 +333,7 @@ impl Ext4Core {
                                 let next_phys = phys_start + (idx + miss_len) as u64;
                                 if self.meta_dirty.contains_key(&next_phys)
                                     || self.data_dirty.contains_key(&next_phys)
-                                    || self.clean_cache.contains_key(&next_phys)
+                                    || self.clean_cache.contains_key(next_phys)
                                 {
                                     break;
                                 }
@@ -373,9 +347,7 @@ impl Ext4Core {
                                 disk_off,
                                 miss_len * PAGE_SIZE,
                             )?;
-                            r20_core::perf::PERF
-                                .ext4_blk_misses
-                                .fetch_add(miss_len as u64, Ordering::Relaxed);
+                            r20_core::perf::add(&r20_core::perf::PERF.ext4_blk_misses, miss_len as u64);
                             for k in 0..miss_len {
                                 let pg = page_offset + (idx + k) as u64;
                                 let pg_off = pg * PAGE_SIZE as u64;
@@ -433,17 +405,9 @@ impl Ext4Core {
         for (i, slot) in out.iter_mut().enumerate() {
             let pg = start_page + i as u64;
             let key = (ino, pg);
-            if let Some((tick, frame)) = self.mmap_cache.get_mut(&key) {
-                r20_core::perf::PERF
-                    .ext4_mmap_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                let old = *tick;
+            if let Some(frame) = self.mmap_cache.get(key) {
+                r20_core::perf::inc(&r20_core::perf::PERF.ext4_mmap_hits);
                 let frame_clone = frame.clone();
-                let now = self.cache_clock.wrapping_add(1);
-                self.cache_clock = now;
-                *tick = now;
-                self.mmap_lru.remove(&(old, ino, pg));
-                self.mmap_lru.insert((now, ino, pg));
                 if writable {
                     self.mmap_writable.insert(key);
                 }
@@ -457,29 +421,25 @@ impl Ext4Core {
     }
 
     fn invalidate_mmap_cache_for_inode(&mut self, ino: u32) {
-        let keys: Vec<(u32, u64)> = self
-            .mmap_cache
-            .range((ino, 0)..=(ino, u64::MAX))
-            .map(|(&k, _)| k)
-            .collect();
+        if self.mmap_cache.is_empty() {
+            return;
+        }
+        let keys = self.mmap_cache.collect_keys_where(|(k_ino, _)| k_ino == ino);
         for k in keys {
-            if let Some((tick, _)) = self.mmap_cache.remove(&k) {
-                self.mmap_lru.remove(&(tick, k.0, k.1));
-            }
+            let _ = self.mmap_cache.remove(k);
             self.mmap_writable.remove(&k);
         }
     }
 
     fn invalidate_mmap_cache_from(&mut self, ino: u32, from_page: u64) {
-        let keys: Vec<(u32, u64)> = self
+        if self.mmap_cache.is_empty() {
+            return;
+        }
+        let keys = self
             .mmap_cache
-            .range((ino, from_page)..=(ino, u64::MAX))
-            .map(|(&k, _)| k)
-            .collect();
+            .collect_keys_where(|(k_ino, k_pg)| k_ino == ino && k_pg >= from_page);
         for k in keys {
-            if let Some((tick, _)) = self.mmap_cache.remove(&k) {
-                self.mmap_lru.remove(&(tick, k.0, k.1));
-            }
+            let _ = self.mmap_cache.remove(k);
             self.mmap_writable.remove(&k);
         }
     }
@@ -561,14 +521,10 @@ impl Ext4Core {
             return Ok(Arc::new(b.clone()));
         }
         if let Some(b) = self.clean_cache_get_shared(blk) {
-            r20_core::perf::PERF
-                .ext4_blk_hits
-                .fetch_add(1, Ordering::Relaxed);
+            r20_core::perf::inc(&r20_core::perf::PERF.ext4_blk_hits);
             return Ok(b);
         }
-        r20_core::perf::PERF
-            .ext4_blk_misses
-            .fetch_add(1, Ordering::Relaxed);
+        r20_core::perf::inc(&r20_core::perf::PERF.ext4_blk_misses);
         let bs = self.sb.block_size;
         let byte_off = blk.checked_mul(bs as u64).ok_or(Errno::EIO)?;
         let data = Arc::new(Self::raw_read_bytes(self.dev.as_ref(), byte_off, bs)?);
@@ -607,9 +563,7 @@ impl Ext4Core {
 
     /// Read and parse inode `ino` (1-based), hitting the coherent in-memory inode cache first.
     pub fn read_inode(&mut self, ino: u32) -> SysResult<Ext4DiskInode> {
-        r20_core::perf::PERF
-            .ext4_inode_reads
-            .fetch_add(1, Ordering::Relaxed);
+        r20_core::perf::inc(&r20_core::perf::PERF.ext4_inode_reads);
         if ino == 0 || ino > self.sb.inodes_count {
             return Err(Errno::ENOENT);
         }
@@ -638,7 +592,8 @@ impl Ext4Core {
         Ok(parsed)
     }
 
-    /// Serialize `inode` (updating CRC32C), update `inode_cache`, and stage its inode table block.
+    /// Serialize `inode` (updating CRC32C), update `inode_cache`, and mutate its staged inode
+    /// table block in-place (zero 4 KiB block clones when already dirty).
     pub fn write_inode(&mut self, inode: &mut Ext4DiskInode) -> SysResult<()> {
         let ino = inode.ino;
         if ino == 0 || ino > self.sb.inodes_count {
@@ -653,10 +608,10 @@ impl Ext4Core {
         let byte_off = local * self.sb.inode_size;
         let blk_num = table_blk + (byte_off / self.sb.block_size) as u64;
         let in_blk_off = byte_off % self.sb.block_size;
-        let mut blk = self.read_block(blk_num)?;
-        let raw_bytes = inode.serialize(&self.sb);
-        blk[in_blk_off..in_blk_off + raw_bytes.len()].copy_from_slice(raw_bytes);
-        self.write_meta_block(blk_num, blk);
+        let raw_len = inode.serialize(&self.sb).len();
+        let raw_bytes = inode.raw[..raw_len].to_vec();
+        let blk = self.ensure_meta_dirty_mut(blk_num)?;
+        blk[in_blk_off..in_blk_off + raw_len].copy_from_slice(&raw_bytes);
         if self.inode_cache.len() >= MAX_INODE_CACHE_ENTRIES && !self.inode_cache.contains_key(&ino)
         {
             self.inode_cache.clear();
@@ -665,14 +620,57 @@ impl Ext4Core {
         Ok(())
     }
 
-    /// Allocate one free data/metadata block, updating bitmaps, counts, and CRC32C checksums.
-    pub fn alloc_block(&mut self, pref_group: u32) -> SysResult<u64> {
+    /// Find the first zero bit in `bm[start_bit..limit_bit]` using fast 64-bit word scanning.
+    #[inline]
+    fn find_first_zero_bit(bm: &[u8], start_bit: usize, limit_bit: usize) -> Option<usize> {
+        let mut bit = start_bit;
+        while bit < limit_bit && (bit & 63) != 0 {
+            if (bm[bit / 8] & (1u8 << (bit & 7))) == 0 {
+                return Some(bit);
+            }
+            bit += 1;
+        }
+        let limit_words = limit_bit / 64;
+        let mut word_idx = bit / 64;
+        while word_idx < limit_words {
+            let off = word_idx * 8;
+            let w = u64::from_le_bytes([
+                bm[off],
+                bm[off + 1],
+                bm[off + 2],
+                bm[off + 3],
+                bm[off + 4],
+                bm[off + 5],
+                bm[off + 6],
+                bm[off + 7],
+            ]);
+            if w != u64::MAX {
+                let candidate = word_idx * 64 + (!w).trailing_zeros() as usize;
+                if candidate < limit_bit {
+                    return Some(candidate);
+                }
+            }
+            word_idx += 1;
+        }
+        bit = word_idx * 64;
+        while bit < limit_bit {
+            if (bm[bit / 8] & (1u8 << (bit & 7))) == 0 {
+                return Some(bit);
+            }
+            bit += 1;
+        }
+        None
+    }
+
+    /// Allocate a contiguous run of up to `max_count` (`>= 1`) free blocks in a single in-place
+    /// bitmap pass using 64-bit word scanning and deferred bitmap CRC32C materialization on flush.
+    pub fn alloc_blocks_run(&mut self, pref_group: u32, max_count: u16) -> SysResult<(u64, u16)> {
         if self.sb.free_blocks_count == 0 {
             return Err(Errno::ENOSPC);
         }
+        let want = (max_count as usize).max(1);
         let ngroups = self.groups.len();
         let bpg = self.sb.blocks_per_group as u64;
-        let bm_bytes = ((self.sb.blocks_per_group as usize) / 8).min(self.sb.block_size);
 
         for offset in 0..ngroups {
             let g = ((pref_group as usize) + offset) % ngroups;
@@ -680,13 +678,11 @@ impl Ext4Core {
                 continue;
             }
             let bm_blk = self.groups[g].block_bitmap;
-            let mut bm = if (self.groups[g].flags & EXT4_BG_BLOCK_UNINIT) != 0 {
+            if (self.groups[g].flags & EXT4_BG_BLOCK_UNINIT) != 0 {
                 let init_bm = self.init_uninit_block_bitmap(g);
                 self.groups[g].flags &= !EXT4_BG_BLOCK_UNINIT;
-                init_bm
-            } else {
-                self.read_block(bm_blk)?
-            };
+                self.write_meta_block(bm_blk, init_bm);
+            }
 
             let group_start = self.sb.first_data_block as u64 + (g as u64) * bpg;
             let group_blocks = self
@@ -694,30 +690,45 @@ impl Ext4Core {
                 .blocks_count
                 .saturating_sub(group_start)
                 .min(bpg) as usize;
+            let hint = self.next_blk_hint[g].min(group_blocks);
 
-            for bit in 0..group_blocks {
-                let byte_i = bit / 8;
-                let mask = 1u8 << (bit % 8);
-                if (bm[byte_i] & mask) == 0 {
-                    bm[byte_i] |= mask;
-                    if self.sb.has_metadata_csum() {
-                        self.groups[g].block_bitmap_csum =
-                            bitmap_checksum(self.sb.csum_seed, &bm[..bm_bytes]);
+            let bm = self.ensure_meta_dirty_mut(bm_blk)?;
+            let found = Self::find_first_zero_bit(bm, hint, group_blocks)
+                .or_else(|| Self::find_first_zero_bit(bm, 0, hint));
+
+            if let Some(first_bit) = found {
+                let max_end = (first_bit + want).min(group_blocks);
+                let mut end_bit = first_bit;
+                while end_bit < max_end {
+                    let byte_i = end_bit / 8;
+                    let mask = 1u8 << (end_bit & 7);
+                    if (bm[byte_i] & mask) != 0 {
+                        break;
                     }
-                    self.groups[g].free_blocks_count =
-                        self.groups[g].free_blocks_count.saturating_sub(1);
-                    self.sb.free_blocks_count = self.sb.free_blocks_count.saturating_sub(1);
-                    self.dirty_groups[g] = true;
-                    self.sb_dirty = true;
-                    self.write_meta_block(bm_blk, bm);
-                    return Ok(group_start + bit as u64);
+                    bm[byte_i] |= mask;
+                    end_bit += 1;
                 }
+                let run_len = (end_bit - first_bit) as u16;
+                self.next_blk_hint[g] = end_bit % group_blocks.max(1);
+                self.groups[g].free_blocks_count =
+                    self.groups[g].free_blocks_count.saturating_sub(run_len as u32);
+                self.sb.free_blocks_count =
+                    self.sb.free_blocks_count.saturating_sub(run_len as u64);
+                self.dirty_groups[g] = true;
+                self.dirty_bbm_csum[g] = true;
+                self.sb_dirty = true;
+                return Ok((group_start + first_bit as u64, run_len));
             }
         }
         Err(Errno::ENOSPC)
     }
 
-    /// Free physical block `blk`, updating bitmaps, counts, and CRC32C checksums.
+    /// Allocate one free data/metadata block.
+    pub fn alloc_block(&mut self, pref_group: u32) -> SysResult<u64> {
+        self.alloc_blocks_run(pref_group, 1).map(|(p, _)| p)
+    }
+
+    /// Free physical block `blk`, mutating the block bitmap in-place and deferring CRC32C to flush.
     pub fn free_block(&mut self, blk: u64) -> SysResult<()> {
         if blk < self.sb.first_data_block as u64 || blk >= self.sb.blocks_count {
             return Err(Errno::EINVAL);
@@ -729,34 +740,32 @@ impl Ext4Core {
             return Err(Errno::EINVAL);
         }
         let bm_blk = self.groups[g].block_bitmap;
-        let mut bm = self.read_block(bm_blk)?;
+        let bm = self.ensure_meta_dirty_mut(bm_blk)?;
         let byte_i = bit / 8;
-        let mask = 1u8 << (bit % 8);
+        let mask = 1u8 << (bit & 7);
         if (bm[byte_i] & mask) == 0 {
             return Ok(());
         }
         bm[byte_i] &= !mask;
-        let bm_bytes = ((self.sb.blocks_per_group as usize) / 8).min(self.sb.block_size);
-        if self.sb.has_metadata_csum() {
-            self.groups[g].block_bitmap_csum = bitmap_checksum(self.sb.csum_seed, &bm[..bm_bytes]);
+        if bit < self.next_blk_hint[g] {
+            self.next_blk_hint[g] = bit;
         }
         self.groups[g].free_blocks_count = self.groups[g].free_blocks_count.saturating_add(1);
         self.sb.free_blocks_count = self.sb.free_blocks_count.saturating_add(1);
         self.dirty_groups[g] = true;
+        self.dirty_bbm_csum[g] = true;
         self.sb_dirty = true;
-        self.write_meta_block(bm_blk, bm);
         Ok(())
     }
 
-    /// Allocate one free inode number (1-based), maintaining `itable_unused`, bitmap checksums,
-    /// and group/superblock free inode counters.
+    /// Allocate one free inode number (1-based) using 64-bit word scanning, in-place bitmap
+    /// mutation, and deferred bitmap CRC32C recomputation on ordered flush.
     pub fn alloc_inode(&mut self, pref_group: u32, is_dir: bool) -> SysResult<u32> {
         if self.sb.free_inodes_count == 0 {
             return Err(Errno::ENOSPC);
         }
         let ngroups = self.groups.len();
         let ipg = self.sb.inodes_per_group as usize;
-        let bm_bytes = (ipg / 8).min(self.sb.block_size);
 
         for offset in 0..ngroups {
             let g = ((pref_group as usize) + offset) % ngroups;
@@ -764,92 +773,84 @@ impl Ext4Core {
                 continue;
             }
             let bm_blk = self.groups[g].inode_bitmap;
-            let mut bm = if (self.groups[g].flags & EXT4_BG_INODE_UNINIT) != 0 {
+            if (self.groups[g].flags & EXT4_BG_INODE_UNINIT) != 0 {
                 self.groups[g].flags &= !EXT4_BG_INODE_UNINIT;
                 self.groups[g].itable_unused = self.sb.inodes_per_group;
                 // In ext4, `BLOCK_UNINIT` cannot remain set once `INODE_UNINIT` is cleared
                 // (`e2fsck` rejects a group with initialized inode bitmap + uninit block bitmap).
                 if (self.groups[g].flags & EXT4_BG_BLOCK_UNINIT) != 0 {
                     let bbm = self.init_uninit_block_bitmap(g);
-                    let bbm_bytes =
-                        ((self.sb.blocks_per_group as usize) / 8).min(self.sb.block_size);
-                    if self.sb.has_metadata_csum() {
-                        self.groups[g].block_bitmap_csum =
-                            bitmap_checksum(self.sb.csum_seed, &bbm[..bbm_bytes]);
-                    }
                     self.groups[g].flags &= !EXT4_BG_BLOCK_UNINIT;
                     let bbm_blk = self.groups[g].block_bitmap;
                     self.write_meta_block(bbm_blk, bbm);
+                    self.dirty_bbm_csum[g] = true;
                 }
                 let mut init_ibm = vec![0u8; self.sb.block_size];
                 for bit in ipg..(self.sb.block_size * 8) {
                     init_ibm[bit / 8] |= 1u8 << (bit % 8);
                 }
-                init_ibm
-            } else {
-                self.read_block(bm_blk)?
-            };
+                self.write_meta_block(bm_blk, init_ibm);
+            }
 
             let start_bit = if g == 0 {
                 (self.sb.first_ino as usize).saturating_sub(1)
             } else {
                 0
             };
+            let hint = self.next_ino_hint[g].max(start_bit).min(ipg);
 
-            for bit in start_bit..ipg {
-                let byte_i = bit / 8;
-                let mask = 1u8 << (bit % 8);
-                if (bm[byte_i] & mask) == 0 {
-                    bm[byte_i] |= mask;
-                    if self.sb.has_metadata_csum() {
-                        self.groups[g].inode_bitmap_csum =
-                            bitmap_checksum(self.sb.csum_seed, &bm[..bm_bytes]);
-                    }
+            let bm = self.ensure_meta_dirty_mut(bm_blk)?;
+            let found = Self::find_first_zero_bit(bm, hint, ipg)
+                .or_else(|| Self::find_first_zero_bit(bm, start_bit, hint));
 
-                    // Keep `bg_itable_unused` consistent with highest allocated inode in group.
-                    let old_used_end = self
-                        .sb
-                        .inodes_per_group
-                        .saturating_sub(self.groups[g].itable_unused);
-                    let needed_end = (bit as u32) + 1;
-                    if needed_end > old_used_end {
-                        // Zero any newly exposed inode slots if inode table wasn't pre-zeroed.
-                        if (self.groups[g].flags & EXT4_BG_INODE_ZEROED) == 0 {
-                            let table_blk = self.groups[g].inode_table;
-                            for slot in old_used_end..needed_end {
-                                let byte_off = (slot as usize) * self.sb.inode_size;
-                                let blk_num = table_blk + (byte_off / self.sb.block_size) as u64;
-                                let in_off = byte_off % self.sb.block_size;
-                                let mut iblk = self.read_block(blk_num)?;
-                                iblk[in_off..in_off + self.sb.inode_size].fill(0);
-                                self.write_meta_block(blk_num, iblk);
-                            }
+            if let Some(bit) = found {
+                bm[bit / 8] |= 1u8 << (bit & 7);
+                self.next_ino_hint[g] = if bit + 1 < ipg { bit + 1 } else { start_bit };
+
+                // Keep `bg_itable_unused` consistent with highest allocated inode in group.
+                let old_used_end = self
+                    .sb
+                    .inodes_per_group
+                    .saturating_sub(self.groups[g].itable_unused);
+                let needed_end = (bit as u32) + 1;
+                if needed_end > old_used_end {
+                    // Zero any newly exposed inode slots if inode table wasn't pre-zeroed.
+                    if (self.groups[g].flags & EXT4_BG_INODE_ZEROED) == 0 {
+                        let table_blk = self.groups[g].inode_table;
+                        let isz = self.sb.inode_size;
+                        let bs = self.sb.block_size;
+                        for slot in old_used_end..needed_end {
+                            let byte_off = (slot as usize) * isz;
+                            let blk_num = table_blk + (byte_off / bs) as u64;
+                            let in_off = byte_off % bs;
+                            let iblk = self.ensure_meta_dirty_mut(blk_num)?;
+                            iblk[in_off..in_off + isz].fill(0);
                         }
-                        self.groups[g].itable_unused =
-                            self.sb.inodes_per_group.saturating_sub(needed_end);
                     }
-
-                    self.groups[g].free_inodes_count =
-                        self.groups[g].free_inodes_count.saturating_sub(1);
-                    if is_dir {
-                        self.groups[g].used_dirs_count =
-                            self.groups[g].used_dirs_count.saturating_add(1);
-                    }
-                    self.sb.free_inodes_count = self.sb.free_inodes_count.saturating_sub(1);
-                    self.dirty_groups[g] = true;
-                    self.sb_dirty = true;
-                    self.write_meta_block(bm_blk, bm);
-
-                    let ino = (g as u32) * self.sb.inodes_per_group + (bit as u32) + 1;
-                    self.inode_cache.remove(&ino);
-                    return Ok(ino);
+                    self.groups[g].itable_unused =
+                        self.sb.inodes_per_group.saturating_sub(needed_end);
                 }
+
+                self.groups[g].free_inodes_count =
+                    self.groups[g].free_inodes_count.saturating_sub(1);
+                if is_dir {
+                    self.groups[g].used_dirs_count =
+                        self.groups[g].used_dirs_count.saturating_add(1);
+                }
+                self.sb.free_inodes_count = self.sb.free_inodes_count.saturating_sub(1);
+                self.dirty_groups[g] = true;
+                self.dirty_ibm_csum[g] = true;
+                self.sb_dirty = true;
+
+                let ino = (g as u32) * self.sb.inodes_per_group + (bit as u32) + 1;
+                self.inode_cache.remove(&ino);
+                return Ok(ino);
             }
         }
         Err(Errno::ENOSPC)
     }
 
-    /// Free inode `ino` (1-based), updating bitmaps, counts, and CRC32C checksums.
+    /// Free inode `ino` (1-based), mutating the inode bitmap in-place and deferring CRC32C to flush.
     pub fn free_inode(&mut self, ino: u32, is_dir: bool) -> SysResult<()> {
         if ino == 0 || ino > self.sb.inodes_count {
             return Err(Errno::EINVAL);
@@ -860,16 +861,15 @@ impl Ext4Core {
             return Err(Errno::EINVAL);
         }
         let bm_blk = self.groups[g].inode_bitmap;
-        let mut bm = self.read_block(bm_blk)?;
+        let bm = self.ensure_meta_dirty_mut(bm_blk)?;
         let byte_i = bit / 8;
-        let mask = 1u8 << (bit % 8);
+        let mask = 1u8 << (bit & 7);
         if (bm[byte_i] & mask) == 0 {
             return Ok(());
         }
         bm[byte_i] &= !mask;
-        let bm_bytes = ((self.sb.inodes_per_group as usize) / 8).min(self.sb.block_size);
-        if self.sb.has_metadata_csum() {
-            self.groups[g].inode_bitmap_csum = bitmap_checksum(self.sb.csum_seed, &bm[..bm_bytes]);
+        if bit < self.next_ino_hint[g] {
+            self.next_ino_hint[g] = bit;
         }
         self.groups[g].free_inodes_count = self.groups[g].free_inodes_count.saturating_add(1);
         if is_dir {
@@ -877,8 +877,8 @@ impl Ext4Core {
         }
         self.sb.free_inodes_count = self.sb.free_inodes_count.saturating_add(1);
         self.dirty_groups[g] = true;
+        self.dirty_ibm_csum[g] = true;
         self.sb_dirty = true;
-        self.write_meta_block(bm_blk, bm);
         self.inode_cache.remove(&ino);
         Ok(())
     }
@@ -888,7 +888,7 @@ impl Ext4Core {
     /// (explicit `fsync`/`sync`/`umount`/`reboot`/`O_SYNC` still flush immediately).
     #[inline]
     pub fn maybe_flush_dirty(&mut self) -> SysResult<()> {
-        if self.data_dirty.len() + self.meta_dirty.len() >= DIRTY_FLUSH_THRESHOLD_BLOCKS {
+        if self.data_dirty.len() + self.meta_dirty.len() >= self.dirty_flush_threshold {
             self.flush_ordered()?;
         }
         Ok(())
@@ -959,22 +959,54 @@ impl Ext4Core {
             self.dev.flush()?;
         }
 
-        // Phase 2: Materialize dirty group descriptors into GDT metadata blocks.
+        // Phase 2: Recompute deferred bitmap CRC32C checksums once per dirty group, then
+        // materialize dirty group descriptors into GDT metadata blocks in-place.
         let gdt_start = self.sb.gdt_start_block();
         let desc_sz = self.sb.desc_size;
         let ngroups = self.groups.len();
+        let has_csum = self.sb.has_metadata_csum();
+        let csum_seed = self.sb.csum_seed;
+        let bbm_bytes = ((self.sb.blocks_per_group as usize) / 8).min(bs);
+        let ibm_bytes = ((self.sb.inodes_per_group as usize) / 8).min(bs);
         for g in 0..ngroups {
-            if !self.dirty_groups[g] {
+            if !self.dirty_groups[g] && !self.dirty_bbm_csum[g] && !self.dirty_ibm_csum[g] {
                 continue;
             }
+            if has_csum && self.dirty_bbm_csum[g] {
+                let bbm_blk = self.groups[g].block_bitmap;
+                let csum = if let Some(b) = self.meta_dirty.get(&bbm_blk) {
+                    bitmap_checksum(csum_seed, &b[..bbm_bytes])
+                } else {
+                    let b = self.read_block_shared(bbm_blk)?;
+                    bitmap_checksum(csum_seed, &b[..bbm_bytes])
+                };
+                self.groups[g].block_bitmap_csum = csum;
+                self.dirty_bbm_csum[g] = false;
+            } else {
+                self.dirty_bbm_csum[g] = false;
+            }
+            if has_csum && self.dirty_ibm_csum[g] {
+                let ibm_blk = self.groups[g].inode_bitmap;
+                let csum = if let Some(b) = self.meta_dirty.get(&ibm_blk) {
+                    bitmap_checksum(csum_seed, &b[..ibm_bytes])
+                } else {
+                    let b = self.read_block_shared(ibm_blk)?;
+                    bitmap_checksum(csum_seed, &b[..ibm_bytes])
+                };
+                self.groups[g].inode_bitmap_csum = csum;
+                self.dirty_ibm_csum[g] = false;
+            } else {
+                self.dirty_ibm_csum[g] = false;
+            }
+
             let byte_off = g * desc_sz;
             let gdt_blk = gdt_start + (byte_off / bs) as u64;
             let in_off = byte_off % bs;
-            let mut blk = self.read_block(gdt_blk)?;
             let mut gd = self.groups[g].clone();
-            gd.serialize(&mut blk[in_off..in_off + desc_sz], g as u32, &self.sb);
+            let sb_copy = self.sb.clone();
+            let blk = self.ensure_meta_dirty_mut(gdt_blk)?;
+            gd.serialize(&mut blk[in_off..in_off + desc_sz], g as u32, &sb_copy);
             self.groups[g] = gd;
-            self.write_meta_block(gdt_blk, blk);
             self.dirty_groups[g] = false;
         }
 
@@ -984,9 +1016,8 @@ impl Ext4Core {
             if bs == 1024 {
                 self.write_meta_block(1, sb_bytes.to_vec());
             } else {
-                let mut blk0 = self.read_block(0)?;
+                let blk0 = self.ensure_meta_dirty_mut(0)?;
                 blk0[1024..2048].copy_from_slice(&sb_bytes);
-                self.write_meta_block(0, blk0);
             }
             self.sb_dirty = false;
         }
@@ -1001,14 +1032,10 @@ impl Ext4Core {
     }
 
     fn read_file_bytes(&mut self, ino: u32, offset: u64, dst: &mut [u8]) -> SysResult<usize> {
-        let t0 = r20_core::perf::ticks_now();
-        r20_core::perf::PERF
-            .ext4_read_calls
-            .fetch_add(1, Ordering::Relaxed);
+        let t0 = r20_core::perf::ticks_if_enabled();
+        r20_core::perf::inc(&r20_core::perf::PERF.ext4_read_calls);
         let res = self.read_file_bytes_inner(ino, offset, dst);
-        r20_core::perf::PERF
-            .ext4_read_ticks
-            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+        r20_core::perf::add_ticks(&r20_core::perf::PERF.ext4_read_ticks, t0);
         res
     }
 
@@ -1023,6 +1050,10 @@ impl Ext4Core {
         let bs = self.sb.block_size;
         let bs_u64 = bs as u64;
         let avail = (inode.size - offset).min(dst.len() as u64) as usize;
+        let start_lb = (offset / bs_u64) as u32;
+        let is_seq = avail >= 16 * 1024
+            || (self.last_read_ino == ino && self.last_read_end_blk == start_lb);
+        let ra_cap = (self.max_clean_blocks / 4).min(COLD_READAHEAD_BLOCKS as usize) as u32;
         let mut done = 0usize;
 
         while done < avail {
@@ -1031,69 +1062,80 @@ impl Ext4Core {
             let blk_off = (cur % bs_u64) as usize;
             let remain = avail - done;
             let blocks_needed = ((remain + blk_off + bs - 1) / bs).min(MAX_IO_RUN_BLOCKS) as u32;
+            let blocks_to_eof =
+                (((inode.size - (lb as u64) * bs_u64) + bs_u64 - 1) / bs_u64).min(MAX_IO_RUN_BLOCKS as u64) as u32;
+            let want_blocks = if is_seq && ra_cap > blocks_needed {
+                blocks_needed.max(ra_cap).min(blocks_to_eof)
+            } else {
+                blocks_needed
+            };
 
-            match lookup_extent_run(self, &inode, lb, blocks_needed)? {
+            match lookup_extent_run(self, &inode, lb, want_blocks)? {
                 Some((phys_start, run_len, false)) => {
                     let run_len = run_len as usize;
                     let mut idx = 0usize;
                     while idx < run_len && done < avail {
                         let phys = phys_start + idx as u64;
                         let in_off = if idx == 0 { blk_off } else { 0 };
-                        let cached: Option<Arc<Vec<u8>>> =
-                            if let Some(b) = self.meta_dirty.get(&phys) {
-                                Some(Arc::new(b.clone()))
-                            } else if let Some(b) = self.data_dirty.get(&phys) {
-                                Some(Arc::new(b.clone()))
-                            } else {
-                                self.clean_cache_get_shared(phys)
-                            };
-
-                        if let Some(blk) = cached {
-                            r20_core::perf::PERF
-                                .ext4_blk_hits
-                                .fetch_add(1, Ordering::Relaxed);
+                        // Zero-clone hot hit path: copy directly from dirty map or O(1) CLOCK cache.
+                        if let Some(b) = self.meta_dirty.get(&phys) {
+                            let chunk = (avail - done).min(bs - in_off);
+                            dst[done..done + chunk].copy_from_slice(&b[in_off..in_off + chunk]);
+                            done += chunk;
+                            idx += 1;
+                            continue;
+                        }
+                        if let Some(b) = self.data_dirty.get(&phys) {
+                            let chunk = (avail - done).min(bs - in_off);
+                            dst[done..done + chunk].copy_from_slice(&b[in_off..in_off + chunk]);
+                            done += chunk;
+                            idx += 1;
+                            continue;
+                        }
+                        if let Some(blk) = self.clean_cache.get(phys) {
+                            r20_core::perf::inc(&r20_core::perf::PERF.ext4_blk_hits);
                             let chunk = (avail - done).min(bs - in_off);
                             dst[done..done + chunk].copy_from_slice(&blk[in_off..in_off + chunk]);
                             done += chunk;
                             idx += 1;
-                        } else {
-                            // Batch all consecutive uncached blocks in this extent into ONE I/O!
-                            let max_by_bytes = (MAX_IO_RUN_BLOCKS * PAGE_SIZE / bs).max(1);
-                            let mut miss_len = 1usize;
-                            while idx + miss_len < run_len && miss_len < max_by_bytes {
-                                let next_phys = phys_start + (idx + miss_len) as u64;
-                                if self.meta_dirty.contains_key(&next_phys)
-                                    || self.data_dirty.contains_key(&next_phys)
-                                    || self.clean_cache.contains_key(&next_phys)
-                                {
-                                    break;
-                                }
-                                miss_len += 1;
-                            }
-                            let disk_off = phys.checked_mul(bs_u64).ok_or(Errno::EIO)?;
-                            let raw = Self::raw_read_bytes(
-                                self.dev.as_ref(),
-                                disk_off,
-                                miss_len * bs,
-                            )?;
-                            r20_core::perf::PERF
-                                .ext4_blk_misses
-                                .fetch_add(miss_len as u64, Ordering::Relaxed);
-
-                            let copy_total = (avail - done).min(miss_len * bs - in_off);
-                            dst[done..done + copy_total]
-                                .copy_from_slice(&raw[in_off..in_off + copy_total]);
-                            done += copy_total;
-
-                            for k in 0..miss_len {
-                                let off_k = k * bs;
-                                self.clean_cache_insert(
-                                    phys + k as u64,
-                                    raw[off_k..off_k + bs].to_vec(),
-                                );
-                            }
-                            idx += miss_len;
+                            continue;
                         }
+
+                        // Batch all consecutive uncached blocks (including sequential readahead)
+                        // in this extent into ONE single VirtIO-Blk request!
+                        let max_by_bytes = (MAX_IO_RUN_BLOCKS * PAGE_SIZE / bs).max(1);
+                        let mut miss_len = 1usize;
+                        while idx + miss_len < run_len && miss_len < max_by_bytes {
+                            let next_phys = phys_start + (idx + miss_len) as u64;
+                            if self.meta_dirty.contains_key(&next_phys)
+                                || self.data_dirty.contains_key(&next_phys)
+                                || self.clean_cache.contains_key(next_phys)
+                            {
+                                break;
+                            }
+                            miss_len += 1;
+                        }
+                        let disk_off = phys.checked_mul(bs_u64).ok_or(Errno::EIO)?;
+                        let raw = Self::raw_read_bytes(
+                            self.dev.as_ref(),
+                            disk_off,
+                            miss_len * bs,
+                        )?;
+                        r20_core::perf::add(&r20_core::perf::PERF.ext4_blk_misses, miss_len as u64);
+
+                        let copy_total = (avail - done).min(miss_len * bs - in_off);
+                        dst[done..done + copy_total]
+                            .copy_from_slice(&raw[in_off..in_off + copy_total]);
+                        done += copy_total;
+
+                        for k in 0..miss_len {
+                            let off_k = k * bs;
+                            self.clean_cache_insert(
+                                phys + k as u64,
+                                raw[off_k..off_k + bs].to_vec(),
+                            );
+                        }
+                        idx += miss_len;
                     }
                 }
                 Some((_, run_len, true)) => {
@@ -1108,6 +1150,8 @@ impl Ext4Core {
                 }
             }
         }
+        self.last_read_ino = ino;
+        self.last_read_end_blk = ((offset + done as u64 + bs_u64 - 1) / bs_u64) as u32;
         Ok(done)
     }
 
@@ -1133,37 +1177,72 @@ impl Ext4Core {
             return Err(Errno::EOPNOTSUPP);
         }
         let end = offset.checked_add(src.len() as u64).ok_or(Errno::EFBIG)?;
-        let bs = self.sb.block_size as u64;
+        let bs_usize = self.sb.block_size;
+        let bs = bs_usize as u64;
         let pref_group = (ino - 1) / self.sb.inodes_per_group;
+        let orig_end_blk = (inode.size + bs - 1) / bs;
         let mut done = 0usize;
 
         while done < src.len() {
             let cur = offset + done as u64;
             let lb = (cur / bs) as u32;
             let blk_off = (cur % bs) as usize;
-            let chunk = (src.len() - done).min(self.sb.block_size - blk_off);
+            let rem = src.len() - done;
 
-            let (phys, mut blk) = match lookup_block(self, &inode, lb)? {
+            // Fast multi-block contiguous append path: allocate up to 256 contiguous blocks in
+            // ONE bitmap scan + ONE extent-tree insertion instead of N per-block allocations.
+            if blk_off == 0 && (lb as u64) >= orig_end_blk && rem >= bs_usize {
+                let want_blocks = (rem / bs_usize).min(MAX_IO_RUN_BLOCKS) as u16;
+                if lookup_block(self, &inode, lb)?.is_none() {
+                    let (phys_start, run_len) = self.alloc_blocks_run(pref_group, want_blocks)?;
+                    insert_extent_run(self, &mut inode, lb, phys_start, run_len)?;
+                    for k in 0..(run_len as usize) {
+                        let s = done + k * bs_usize;
+                        self.write_data_block(
+                            phys_start + k as u64,
+                            src[s..s + bs_usize].to_vec(),
+                        );
+                    }
+                    done += (run_len as usize) * bs_usize;
+                    continue;
+                }
+            }
+
+            let chunk = rem.min(bs_usize - blk_off);
+
+            let (phys, blk) = match lookup_block(self, &inode, lb)? {
                 Some((p, false)) => {
-                    let b = if blk_off == 0 && chunk == self.sb.block_size {
-                        vec![0u8; self.sb.block_size]
+                    if blk_off == 0 && chunk == bs_usize {
+                        (p, src[done..done + bs_usize].to_vec())
                     } else {
-                        self.read_block(p)?
-                    };
-                    (p, b)
+                        let mut b = self.read_block(p)?;
+                        b[blk_off..blk_off + chunk].copy_from_slice(&src[done..done + chunk]);
+                        (p, b)
+                    }
                 }
                 Some((p, true)) => {
                     mark_extent_block_initialized(self, &mut inode, lb)?;
-                    (p, vec![0u8; self.sb.block_size])
+                    if blk_off == 0 && chunk == bs_usize {
+                        (p, src[done..done + bs_usize].to_vec())
+                    } else {
+                        let mut b = vec![0u8; bs_usize];
+                        b[blk_off..blk_off + chunk].copy_from_slice(&src[done..done + chunk]);
+                        (p, b)
+                    }
                 }
                 None => {
                     let p = self.alloc_block(pref_group)?;
                     insert_extent_block(self, &mut inode, lb, p)?;
-                    (p, vec![0u8; self.sb.block_size])
+                    if blk_off == 0 && chunk == bs_usize {
+                        (p, src[done..done + bs_usize].to_vec())
+                    } else {
+                        let mut b = vec![0u8; bs_usize];
+                        b[blk_off..blk_off + chunk].copy_from_slice(&src[done..done + chunk]);
+                        (p, b)
+                    }
                 }
             };
 
-            blk[blk_off..blk_off + chunk].copy_from_slice(&src[done..done + chunk]);
             self.write_data_block(phys, blk);
             done += chunk;
         }
@@ -1178,7 +1257,7 @@ impl Ext4Core {
             let start_page = offset / PAGE_SIZE as u64;
             let end_page = (end - 1) / PAGE_SIZE as u64;
             for p in start_page..=end_page {
-                if let Some((_, frame)) = self.mmap_cache.get(&(ino, p)) {
+                if let Some(frame) = self.mmap_cache.peek((ino, p)) {
                     let page_start = p * PAGE_SIZE as u64;
                     let copy_start = offset.max(page_start);
                     let copy_end = end.min(page_start + PAGE_SIZE as u64);
@@ -1215,7 +1294,7 @@ impl Ext4Core {
             let page_tail = (new_len % PAGE_SIZE as u64) as usize;
             if page_tail != 0 {
                 let last_page = new_len / PAGE_SIZE as u64;
-                if let Some((_, frame)) = self.mmap_cache.get(&(ino, last_page)) {
+                if let Some(frame) = self.mmap_cache.peek((ino, last_page)) {
                     let _ = zero_frame_bytes(frame, page_tail, PAGE_SIZE - page_tail);
                 }
             }
@@ -1282,17 +1361,21 @@ impl Ext4Fs {
         let total_frames = KernelServices::frame_alloc()
             .map(|fa| fa.stats().total_4k)
             .unwrap_or(0);
-        let (max_clean_blocks, max_mmap_pages) = if total_frames >= 524_288 {
-            // >= 2 GiB RAM: 192 MiB block cache + 384 MiB mmap page cache
-            (49_152, 98_304)
+        let (max_clean_blocks, max_mmap_pages, dirty_flush_threshold) = if total_frames >= 524_288 {
+            // >= 2 GiB RAM: 192 MiB block cache + 384 MiB mmap page cache + 64 MiB dirty writeback window
+            (49_152, 98_304, 16_384)
         } else if total_frames >= 262_144 {
-            // >= 1 GiB RAM: 96 MiB block cache + 256 MiB mmap page cache
-            (24_576, 65_536)
+            // >= 1 GiB RAM: 96 MiB block cache + 256 MiB mmap page cache + 32 MiB dirty window
+            (24_576, 65_536, 8_192)
         } else if total_frames >= 65_536 {
-            // >= 256 MiB RAM: 32 MiB block cache + 32 MiB mmap page cache
-            (8_192, 8_192)
+            // >= 256 MiB RAM: 32 MiB block cache + 32 MiB mmap page cache + 8 MiB dirty window
+            (8_192, 8_192, DIRTY_FLUSH_THRESHOLD_BLOCKS)
         } else {
-            (DEFAULT_CLEAN_CACHE_BLOCKS, DEFAULT_MMAP_CACHE_PAGES)
+            (
+                DEFAULT_CLEAN_CACHE_BLOCKS,
+                DEFAULT_MMAP_CACHE_PAGES,
+                DIRTY_FLUSH_THRESHOLD_BLOCKS,
+            )
         };
 
         let dev_id = NEXT_EXT4_DEV.fetch_add(1, Ordering::Relaxed);
@@ -1305,18 +1388,21 @@ impl Ext4Fs {
                     groups,
                     data_dirty: BTreeMap::new(),
                     meta_dirty: BTreeMap::new(),
-                    clean_cache: BTreeMap::new(),
-                    clean_lru: BTreeSet::new(),
+                    clean_cache: ClockCache::new(max_clean_blocks),
                     max_clean_blocks,
-                    cache_clock: 0,
-                    mmap_cache: BTreeMap::new(),
-                    mmap_lru: BTreeSet::new(),
+                    mmap_cache: ClockCache::new(max_mmap_pages),
                     mmap_writable: BTreeSet::new(),
-                    max_mmap_pages,
                     inode_cache: BTreeMap::new(),
                     open_counts: BTreeMap::new(),
                     sb_dirty: false,
                     dirty_groups: vec![false; ngroups],
+                    dirty_bbm_csum: vec![false; ngroups],
+                    dirty_ibm_csum: vec![false; ngroups],
+                    next_blk_hint: vec![0; ngroups],
+                    next_ino_hint: vec![0; ngroups],
+                    dirty_flush_threshold,
+                    last_read_ino: 0,
+                    last_read_end_blk: 0,
                 },
                 LockRank::Inode,
             ),

@@ -62,43 +62,62 @@ pub fn global_vfs() -> Option<&'static Vfs> {
     }
 }
 
-/// Initialize the global VFS, unpack the boot initramfs (if provided in `boot_info`), mount
-/// `/dev`, `/proc`, and `/sys`, and register the VFS with [`KernelServices`].
-pub fn init(boot_info: &BootInfo) {
+/// Unpack the boot initramfs into the global VFS root tmpfs (if present in `boot_info`).
+pub fn unpack_boot_initramfs(boot_info: &BootInfo) {
+    let Some(vfs) = global_vfs() else {
+        return;
+    };
+    if !boot_info.has_initramfs() {
+        return;
+    }
+    let va = boot_info.phys_to_virt(boot_info.initramfs_pa);
+    let len = boot_info.initramfs_len as usize;
+    if va.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: Bootloader/arch HAL guarantees `[initramfs_pa, initramfs_pa + initramfs_len)`
+    // is mapped read-only in HHDM and remains valid during boot.
+    let cpio_slice = unsafe { slice::from_raw_parts(va.as_u64() as *const u8, len) };
+    match vfs.mount_initramfs(cpio_slice) {
+        Ok(entries) => {
+            r20_core::kinfo!("r20-vfs: unpacked initramfs ({} entries, {} bytes)", entries, len);
+        }
+        Err(e) => {
+            r20_core::kwarn!("r20-vfs: failed to unpack initramfs: {}", e);
+        }
+    }
+}
+
+/// Initialize the global VFS, optionally unpacking the boot initramfs, mount `/dev`, `/proc`,
+/// and `/sys`, and register the VFS with [`KernelServices`].
+pub fn init_with_options(boot_info: &BootInfo, unpack_initramfs: bool) {
     if GLOBAL_VFS_PTR.load(Ordering::Acquire) != 0 {
         return;
     }
 
     let vfs: &'static Vfs = Box::leak(Box::new(Vfs::new()));
+    let raw = vfs as *const Vfs as usize;
+    if GLOBAL_VFS_PTR
+        .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
 
     // Unpack initramfs before mounting /dev, /proc, /sys so initramfs directories exist cleanly.
-    if boot_info.has_initramfs() {
-        let va = boot_info.phys_to_virt(boot_info.initramfs_pa);
-        let len = boot_info.initramfs_len as usize;
-        if !va.is_null() && len > 0 {
-            // SAFETY: Bootloader/arch HAL guarantees `[initramfs_pa, initramfs_pa + initramfs_len)`
-            // is mapped read-only in HHDM and remains valid throughout `init()`.
-            let cpio_slice = unsafe { slice::from_raw_parts(va.as_u64() as *const u8, len) };
-            match vfs.mount_initramfs(cpio_slice) {
-                Ok(entries) => {
-                    r20_core::kinfo!("r20-vfs: unpacked initramfs ({} entries, {} bytes)", entries, len);
-                }
-                Err(e) => {
-                    r20_core::kwarn!("r20-vfs: failed to unpack initramfs: {}", e);
-                }
-            }
-        }
+    if unpack_initramfs {
+        unpack_boot_initramfs(boot_info);
     }
 
     if let Err(e) = vfs.mount_standard_pseudo_fs() {
         r20_core::kwarn!("r20-vfs: pseudo-fs mount warning: {}", e);
     }
 
-    let raw = vfs as *const Vfs as usize;
-    if GLOBAL_VFS_PTR
-        .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        KernelServices::register_vfs(vfs);
-    }
+    KernelServices::register_vfs(vfs);
+}
+
+/// Initialize the global VFS, unpack the boot initramfs (if provided in `boot_info`), mount
+/// `/dev`, `/proc`, and `/sys`, and register the VFS with [`KernelServices`].
+pub fn init(boot_info: &BootInfo) {
+    init_with_options(boot_info, true);
 }

@@ -167,7 +167,7 @@ pub fn print_boot_banner(boot_info: &BootInfo, cfg: &BootConfig<'_>) {
 
     r20_core::kprintln!("============================================================");
     r20_core::kinfo!(
-        "R20 OS v0.1.0 | arch={} | cpus={} | mode={}",
+        "R20 OS v0.2.0 | arch={} | cpus={} | mode={}",
         boot_info.arch.as_str(),
         boot_info.cpu_count,
         cfg.mode.as_str()
@@ -202,7 +202,7 @@ pub fn print_boot_banner(boot_info: &BootInfo, cfg: &BootConfig<'_>) {
 /// Mount direct block root (`root=/dev/vda`) if requested on cmdline, re-mount standard pseudo
 /// filesystems (`/dev`, `/proc`, `/sys`, `/tmp`, `/run`, `/dev/pts`), and auto-detect remaining
 /// VirtIO-Blk disks onto `/mnt/ext4` and `/mnt/fat32` without ever double-mounting the root disk.
-pub fn mount_block_filesystems(cfg: &BootConfig<'_>) {
+pub fn mount_block_filesystems(boot_info: &BootInfo, cfg: &BootConfig<'_>) {
     let Some(vfs) = KernelServices::vfs() else {
         return;
     };
@@ -231,11 +231,15 @@ pub fn mount_block_filesystems(cfg: &BootConfig<'_>) {
             }
             Err(e) => {
                 r20_core::kerror!(
-                    "VFS: failed to mount root=/dev/{} ({}): {}",
+                    "VFS: failed to mount root=/dev/{} ({}): {}; falling back to initramfs",
                     root_blk,
                     fstype,
                     e
                 );
+                r20_vfs::unpack_boot_initramfs(boot_info);
+                if let Some(gvfs) = r20_vfs::global_vfs() {
+                    let _ = gvfs.mount_standard_pseudo_fs();
+                }
             }
         }
     }
@@ -323,14 +327,16 @@ pub fn run_bringup_selftest(boot_info: &BootInfo, cfg: &BootConfig<'_>) {
     assert_eq!(rb.read_bytes(&mut out), 6);
     assert_eq!(&out, b"r20-ok");
 
-    // 3. Spot-check VFS mounts when disks / initramfs are active.
+    // 3. Spot-check VFS mounts when initramfs root or secondary disks are active.
     if let Some(vfs) = KernelServices::vfs() {
-        if boot_info.has_initramfs() {
+        if boot_info.has_initramfs() && cfg.root_block_name().is_none() {
             let init_ok = vfs.stat("/", "/init", true).is_ok();
             let bb_ok = vfs.stat("/", "/bin/busybox", true).is_ok();
             r20_core::kinfo!("VFS check: /init={} /bin/busybox={}", init_ok, bb_ok);
         }
-        if cfg.disks {
+        let has_secondary_disks =
+            KernelServices::block_devices().len() > usize::from(cfg.root_block_name().is_some());
+        if cfg.disks && has_secondary_disks {
             let mut ext4_ok = false;
             if let Ok(f) = vfs.open("/", "/mnt/ext4/hello.txt", OpenFlags::O_RDONLY, FileMode::default()) {
                 let mut buf = [0u8; 64];

@@ -5,9 +5,82 @@
 
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::services::KernelServices;
+
+/// Runtime switch for detailed kernel performance telemetry (default: `false` for zero hot-path
+/// overhead; toggle dynamically via `echo 1 > /proc/r20_perf` / `echo 0 > /proc/r20_perf`).
+static PERF_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub fn is_enabled() -> bool {
+    PERF_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_enabled(enabled: bool) {
+    PERF_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Zero all telemetry counters (triggered by writing `reset` to `/proc/r20_perf`).
+pub fn reset_all() {
+    for i in 0..SYSCALL_BUCKET_COUNT {
+        PERF.syscall_count[i].store(0, Ordering::Relaxed);
+        PERF.syscall_ticks[i].store(0, Ordering::Relaxed);
+    }
+    for c in [
+        &PERF.pf_total,
+        &PERF.pf_ticks,
+        &PERF.pf_anon,
+        &PERF.pf_file,
+        &PERF.pf_cow,
+        &PERF.tlb_shootdowns,
+        &PERF.tlb_shootdown_ticks,
+        &PERF.blk_read_ops,
+        &PERF.blk_read_bytes,
+        &PERF.blk_read_ticks,
+        &PERF.blk_write_ops,
+        &PERF.blk_write_bytes,
+        &PERF.blk_write_ticks,
+        &PERF.blk_flush_ops,
+        &PERF.blk_flush_ticks,
+        &PERF.ext4_blk_hits,
+        &PERF.ext4_blk_misses,
+        &PERF.ext4_mmap_hits,
+        &PERF.ext4_mmap_misses,
+        &PERF.ext4_inode_reads,
+        &PERF.ext4_read_calls,
+        &PERF.ext4_read_ticks,
+        &PERF.net_rx_pkts,
+        &PERF.net_rx_bytes,
+        &PERF.net_tx_pkts,
+        &PERF.net_tx_bytes,
+        &PERF.net_tx_wait_ticks,
+        &PERF.net_poll_calls,
+        &PERF.net_poll_ticks,
+        &PERF.tcp_retransmits,
+        &PERF.tcp_ooo_pkts,
+        &PERF.tcp_acks_sent,
+        &PERF.drm_atomic_commits,
+        &PERF.drm_full_flushes,
+        &PERF.drm_partial_flushes,
+        &PERF.drm_transfer_pixels,
+        &PERF.gpu_present_calls,
+        &PERF.gpu_present_ticks,
+        &PERF.input_events,
+        &PERF.input_poll_calls,
+        &PERF.input_poll_ticks,
+        &PERF.ctx_switches,
+        &PERF.idle_hlt_ticks,
+        &PERF.io_wake_calls,
+        &PERF.io_wake_tasks,
+        &PERF.epoll_loops,
+        &PERF.epoll_empty_loops,
+        &PERF.poll_loops,
+    ] {
+        c.store(0, Ordering::Relaxed);
+    }
+}
 
 /// Syscall latency/count aggregation buckets.
 #[repr(usize)]
@@ -172,11 +245,43 @@ pub fn ticks_now() -> u64 {
     KernelServices::hal().map(|h| h.ticks()).unwrap_or(0)
 }
 
-#[inline]
+#[inline(always)]
+pub fn ticks_if_enabled() -> u64 {
+    if is_enabled() {
+        ticks_now()
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+pub fn inc(counter: &AtomicU64) {
+    if is_enabled() {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub fn add(counter: &AtomicU64, delta: u64) {
+    if is_enabled() {
+        counter.fetch_add(delta, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub fn add_ticks(counter: &AtomicU64, t0: u64) {
+    if is_enabled() {
+        counter.fetch_add(ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
 pub fn record_syscall(bucket: SyscallBucket, elapsed_ticks: u64) {
-    let i = bucket as usize;
-    PERF.syscall_count[i].fetch_add(1, Ordering::Relaxed);
-    PERF.syscall_ticks[i].fetch_add(elapsed_ticks, Ordering::Relaxed);
+    if is_enabled() {
+        let i = bucket as usize;
+        PERF.syscall_count[i].fetch_add(1, Ordering::Relaxed);
+        PERF.syscall_ticks[i].fetch_add(elapsed_ticks, Ordering::Relaxed);
+    }
 }
 
 #[inline]
@@ -196,8 +301,11 @@ pub fn format_proc_r20_perf() -> String {
     let uptime_us = ticks_to_us(now_ticks, freq);
 
     let mut out = format!(
-        "uptime_us {}\nticks_hz {}\ncpus {}\n",
-        uptime_us, freq, cpus
+        "enabled {}\nuptime_us {}\nticks_hz {}\ncpus {}\n",
+        usize::from(is_enabled()),
+        uptime_us,
+        freq,
+        cpus
     );
 
     let mut total_sys_cnt = 0u64;

@@ -87,9 +87,11 @@ pub extern "C" fn r20_kernel_main(boot_info: &BootInfo) -> ! {
     // 3. Hardware bus probing (DTB VirtIO-MMIO, PCIe ECAM/PCI, VirtIO blk/net/gpu/input, DRM, evdev, TTY)
     r20_drivers::init(&info);
     boot::bridge_driver_char_devices();
-    // 4. VFS, root tmpfs, initramfs unpack, devfs/procfs/sysfs, direct ext4 root (`/`) or ext4/FAT32 mounts
-    r20_vfs::init(&info);
-    boot::mount_block_filesystems(&cfg);
+    // 4. VFS, root tmpfs (skip initramfs unpack when direct block root is requested), devfs/procfs/sysfs,
+    //    direct ext4 root (`/`) or ext4/FAT32 mounts (falls back to initramfs if block root fails).
+    let direct_block_root = cfg.root_block_name().is_some();
+    r20_vfs::init_with_options(&info, !direct_block_root);
+    boot::mount_block_filesystems(&info, &cfg);
     // 5. Unified network stack (attaches VirtIO-Net devices via sync_from_kernel_devices)
     r20_net::init(&info);
     boot::apply_network_config(&cfg);

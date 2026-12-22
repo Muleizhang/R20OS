@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use r20_core::addr::{PhysAddr, PAGE_SIZE};
 use r20_core::dev_iface::NetDevice;
@@ -125,6 +125,28 @@ pub struct VirtioNetCtrlHdr {
 
 const _: () = assert!(size_of::<VirtioNetCtrlHdr>() == 2);
 
+struct RxUsedWatch {
+    used_idx_ptr: *const u16,
+    last_used: Arc<AtomicU16>,
+    staged_len: Arc<AtomicUsize>,
+}
+
+// SAFETY: `used_idx_ptr` points into the queue's pinned DMA buffer for the lifetime of `VirtioNet`;
+// only volatile reads are performed against `used_idx_ptr`.
+unsafe impl Send for RxUsedWatch {}
+unsafe impl Sync for RxUsedWatch {}
+
+impl RxUsedWatch {
+    #[inline]
+    fn has_ready(&self) -> bool {
+        if self.staged_len.load(Ordering::Relaxed) != 0 {
+            return true;
+        }
+        let used_idx = unsafe { core::ptr::read_volatile(self.used_idx_ptr) };
+        used_idx != self.last_used.load(Ordering::Relaxed)
+    }
+}
+
 struct NetRxQueue {
     vq: VirtQueue,
     pool: PacketSlotPool,
@@ -132,14 +154,23 @@ struct NetRxQueue {
     head_to_slot: Vec<u16>,
     staged: VecDeque<Vec<u8>>,
     repost_scratch: Vec<usize>,
+    last_used_shadow: Arc<AtomicU16>,
+    staged_len_shadow: Arc<AtomicUsize>,
 }
 
 impl NetRxQueue {
-    fn new(transport: &dyn VirtioTransport, queue_idx: u16) -> SysResult<Self> {
+    fn new(transport: &dyn VirtioTransport, queue_idx: u16) -> SysResult<(Self, RxUsedWatch)> {
         let vq = VirtQueue::new(transport, queue_idx, DEFAULT_RING_SIZE)?;
         let qsize = vq.size() as usize;
         let num_slots = qsize.min(DEFAULT_RING_SIZE as usize);
         let pool = PacketSlotPool::alloc(num_slots)?;
+        let last_used_shadow = Arc::new(AtomicU16::new(vq.last_used_idx()));
+        let staged_len_shadow = Arc::new(AtomicUsize::new(0));
+        let watch = RxUsedWatch {
+            used_idx_ptr: vq.used_idx_ptr_raw(),
+            last_used: Arc::clone(&last_used_shadow),
+            staged_len: Arc::clone(&staged_len_shadow),
+        };
         let mut q = Self {
             vq,
             pool,
@@ -147,9 +178,19 @@ impl NetRxQueue {
             head_to_slot: vec![0u16; qsize],
             staged: VecDeque::with_capacity(RX_NAPI_BATCH),
             repost_scratch: Vec::with_capacity(RX_NAPI_BATCH),
+            last_used_shadow,
+            staged_len_shadow,
         };
         q.populate_all()?;
-        Ok(q)
+        Ok((q, watch))
+    }
+
+    #[inline]
+    fn sync_watch(&self) {
+        self.last_used_shadow
+            .store(self.vq.last_used_idx(), Ordering::Release);
+        self.staged_len_shadow
+            .store(self.staged.len(), Ordering::Release);
     }
 
     fn populate_all(&mut self) -> SysResult<()> {
@@ -189,12 +230,8 @@ impl NetRxQueue {
             let total = (total_len as usize).min(SLOT_STRIDE);
             if total > NET_HDR_SIZE {
                 let payload_len = total - NET_HDR_SIZE;
-                r20_core::perf::PERF
-                    .net_rx_pkts
-                    .fetch_add(1, Ordering::Relaxed);
-                r20_core::perf::PERF
-                    .net_rx_bytes
-                    .fetch_add(payload_len as u64, Ordering::Relaxed);
+                r20_core::perf::inc(&r20_core::perf::PERF.net_rx_pkts);
+                r20_core::perf::add(&r20_core::perf::PERF.net_rx_bytes, payload_len as u64);
                 // SAFETY: slot is owned by the driver until reposted right after this batch.
                 let payload = unsafe {
                     core::slice::from_raw_parts(pool.slot_ptr(slot).add(NET_HDR_SIZE), payload_len)
@@ -213,6 +250,7 @@ impl NetRxQueue {
             self.repost_scratch.clear();
             transport.notify_queue(self.vq.queue_idx());
         }
+        self.sync_watch();
         res
     }
 
@@ -221,8 +259,10 @@ impl NetRxQueue {
             let _ = self.refill_staged_batch(transport, RX_NAPI_BATCH);
         }
         let Some(frame) = self.staged.pop_front() else {
+            self.sync_watch();
             return Ok(None);
         };
+        self.sync_watch();
         if frame.len() > buf.len() {
             return Err(Errno::EMSGSIZE);
         }
@@ -272,12 +312,8 @@ impl NetRxQueue {
             let total = (total_len as usize).min(SLOT_STRIDE);
             if total > NET_HDR_SIZE {
                 let payload_len = total - NET_HDR_SIZE;
-                r20_core::perf::PERF
-                    .net_rx_pkts
-                    .fetch_add(1, Ordering::Relaxed);
-                r20_core::perf::PERF
-                    .net_rx_bytes
-                    .fetch_add(payload_len as u64, Ordering::Relaxed);
+                r20_core::perf::inc(&r20_core::perf::PERF.net_rx_pkts);
+                r20_core::perf::add(&r20_core::perf::PERF.net_rx_bytes, payload_len as u64);
                 // SAFETY: slot is owned by driver until reposted after this callback.
                 let payload = unsafe {
                     core::slice::from_raw_parts(pool.slot_ptr(slot).add(NET_HDR_SIZE), payload_len)
@@ -296,6 +332,7 @@ impl NetRxQueue {
             self.repost_scratch.clear();
             transport.notify_queue(self.vq.queue_idx());
         }
+        self.sync_watch();
 
         NapiPollResult {
             processed: processed + res.processed,
@@ -356,16 +393,14 @@ impl NetTxQueue {
             Some(s) => s,
             None => {
                 // Spin briefly once to allow synchronous/fast mock or hypervisor completion.
-                let t0 = r20_core::perf::ticks_now();
+                let t0 = r20_core::perf::ticks_if_enabled();
                 for _ in 0..1024 {
                     if self.reclaim_completed() > 0 {
                         break;
                     }
                     core::hint::spin_loop();
                 }
-                r20_core::perf::PERF
-                    .net_tx_wait_ticks
-                    .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+                r20_core::perf::add_ticks(&r20_core::perf::PERF.net_tx_wait_ticks, t0);
                 self.free_slots.pop().ok_or(Errno::EAGAIN)?
             }
         };
@@ -384,12 +419,8 @@ impl NetTxQueue {
         {
             Ok(head) => {
                 self.head_to_slot[head as usize] = slot as u16;
-                r20_core::perf::PERF
-                    .net_tx_pkts
-                    .fetch_add(1, Ordering::Relaxed);
-                r20_core::perf::PERF
-                    .net_tx_bytes
-                    .fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                r20_core::perf::inc(&r20_core::perf::PERF.net_tx_pkts);
+                r20_core::perf::add(&r20_core::perf::PERF.net_tx_bytes, pkt.len() as u64);
                 Ok(())
             }
             Err(e) => {
@@ -471,6 +502,7 @@ pub struct VirtioNet {
     mtu: usize,
     features: u64,
     rx_queues: MultiQueueSet<NetRxQueue>,
+    rx_watches: Vec<RxUsedWatch>,
     tx_queues: MultiQueueSet<NetTxQueue>,
     ctrl_queue: Option<IrqSpinLock<NetCtrlQueue>>,
     mq_enabled: bool,
@@ -521,6 +553,7 @@ impl VirtioNet {
         let target_pairs = max_pairs.min(MAX_NET_QUEUE_PAIRS);
 
         let mut rx_vec = Vec::with_capacity(target_pairs);
+        let mut rx_watches = Vec::with_capacity(target_pairs);
         let mut tx_vec = Vec::with_capacity(target_pairs);
         for pair in 0..target_pairs {
             let rx_idx = (pair * 2) as u16;
@@ -529,8 +562,9 @@ impl VirtioNet {
                 NetRxQueue::new(transport.as_ref(), rx_idx),
                 NetTxQueue::new(transport.as_ref(), tx_idx),
             ) {
-                (Ok(rx), Ok(tx)) => {
+                (Ok((rx, watch)), Ok(tx)) => {
                     rx_vec.push(rx);
+                    rx_watches.push(watch);
                     tx_vec.push(tx);
                 }
                 (Err(e), _) | (_, Err(e)) if pair == 0 => {
@@ -582,6 +616,7 @@ impl VirtioNet {
                 mq_enabled = true;
             } else {
                 rx_vec.truncate(1);
+                rx_watches.truncate(1);
                 tx_vec.truncate(1);
             }
         }
@@ -600,6 +635,7 @@ impl VirtioNet {
             mtu,
             features,
             rx_queues: MultiQueueSet::new(rx_vec),
+            rx_watches,
             tx_queues: MultiQueueSet::new(tx_vec),
             ctrl_queue,
             mq_enabled,
@@ -698,6 +734,11 @@ impl NetDevice for VirtioNet {
 
     fn num_queues(&self) -> usize {
         self.rx_queues.len()
+    }
+
+    #[inline]
+    fn has_rx_ready(&self) -> bool {
+        self.rx_watches.iter().any(RxUsedWatch::has_ready)
     }
 
     fn rx_poll(&self, queue: usize, buf: &mut [u8]) -> SysResult<Option<usize>> {

@@ -1031,15 +1031,21 @@ impl InodeOps for ProcDynamicInode {
         self.ino
     }
     fn open(&self, flags: OpenFlags) -> SysResult<Arc<dyn FileOps>> {
-        if flags.is_writable() {
+        let writable_perf = matches!(self.kind, ProcFileKind::R20Perf);
+        if flags.is_writable() && !writable_perf {
             return Err(Errno::EACCES);
         }
-        let data = self.render_bytes();
+        let data = if flags.is_readable() || !writable_perf {
+            self.render_bytes()
+        } else {
+            Vec::new()
+        };
         Ok(Arc::new(ProcMemFile {
             ino: self.ino,
             data,
             offset: AtomicU64::new(0),
             flags,
+            is_perf_ctl: writable_perf,
         }))
     }
     fn stat(&self) -> SysResult<KStat> {
@@ -1053,6 +1059,7 @@ struct ProcMemFile {
     data: Vec<u8>,
     offset: AtomicU64,
     flags: OpenFlags,
+    is_perf_ctl: bool,
 }
 
 impl FileOps for ProcMemFile {
@@ -1067,8 +1074,19 @@ impl FileOps for ProcMemFile {
         Ok(n)
     }
 
-    fn write(&self, _buf: &[u8]) -> SysResult<usize> {
-        Err(Errno::EACCES)
+    fn write(&self, buf: &[u8]) -> SysResult<usize> {
+        if !self.is_perf_ctl {
+            return Err(Errno::EACCES);
+        }
+        if let Ok(s) = core::str::from_utf8(buf) {
+            match s.trim() {
+                "1" | "on" | "true" => r20_core::perf::set_enabled(true),
+                "0" | "off" | "false" => r20_core::perf::set_enabled(false),
+                "reset" => r20_core::perf::reset_all(),
+                _ => {}
+            }
+        }
+        Ok(buf.len())
     }
 
     fn pread(&self, offset: u64, buf: &mut [u8]) -> SysResult<usize> {

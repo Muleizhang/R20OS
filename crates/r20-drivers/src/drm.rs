@@ -1171,8 +1171,11 @@ impl DrmFramebuffer {
     }
 }
 
-/// Target 60 Hz VBlank period in nanoseconds (`1 / 60 s = 16.667 ms`).
-pub(crate) const VBLANK_PERIOD_NS: u64 = 16_666_667;
+/// Minimum inter-flip pacing interval (~75 Hz ceiling = 13.333 ms).
+/// Frames taking >= 13.3 ms complete immediately (eliminating the rigid 60 Hz -> 30 Hz
+/// quantization cliff), while bursty drag commits (< 13.3 ms apart) are smoothly paced so
+/// host display flushing is never saturated.
+pub(crate) const MIN_FLIP_INTERVAL_NS: u64 = 13_333_333;
 
 /// Per-client isolated DRM state (`client_caps`, vblank/flip event FIFO, pending-flip gating).
 /// Keyed by explicit `DrmClientFile` ID (high bit set) or process PID (for shared `devfs` opens).
@@ -1438,7 +1441,7 @@ impl DrmDevice {
             }
         }
         let need_full_bind = !was_persistent;
-        let t0 = r20_core::perf::ticks_now();
+        let t0 = r20_core::perf::ticks_if_enabled();
         let outcome = self.backend.present_persistent_2d(
             0,
             width,
@@ -1458,15 +1461,9 @@ impl DrmDevice {
                 return Ok(false);
             }
             PersistentPresent::Flushed(px) => {
-                r20_core::perf::PERF
-                    .drm_transfer_pixels
-                    .fetch_add(px, Ordering::Relaxed);
-                r20_core::perf::PERF
-                    .gpu_present_calls
-                    .fetch_add(1, Ordering::Relaxed);
-                r20_core::perf::PERF
-                    .gpu_present_ticks
-                    .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+                r20_core::perf::add(&r20_core::perf::PERF.drm_transfer_pixels, px);
+                r20_core::perf::inc(&r20_core::perf::PERF.gpu_present_calls);
+                r20_core::perf::add_ticks(&r20_core::perf::PERF.gpu_present_ticks, t0);
 
                 let mut st = self.state.lock();
                 st.persistent_scanout_bound = true;
@@ -1529,19 +1526,13 @@ impl DrmDevice {
             .map(|r| (r.x, r.y, r.w, r.h));
 
         if let Some((_, _, tw, th, _)) = t_tuple {
-            r20_core::perf::PERF
-                .drm_transfer_pixels
-                .fetch_add((tw as u64) * (th as u64), Ordering::Relaxed);
+            r20_core::perf::add(&r20_core::perf::PERF.drm_transfer_pixels, (tw as u64) * (th as u64));
         }
-        let t0 = r20_core::perf::ticks_now();
+        let t0 = r20_core::perf::ticks_if_enabled();
         self.backend
             .present_2d(0, res_id, width, height, need_set_scanout, t_tuple, f_tuple)?;
-        r20_core::perf::PERF
-            .gpu_present_calls
-            .fetch_add(1, Ordering::Relaxed);
-        r20_core::perf::PERF
-            .gpu_present_ticks
-            .fetch_add(r20_core::perf::ticks_now().wrapping_sub(t0), Ordering::Relaxed);
+        r20_core::perf::inc(&r20_core::perf::PERF.gpu_present_calls);
+        r20_core::perf::add_ticks(&r20_core::perf::PERF.gpu_present_ticks, t0);
 
         let mut st = self.state.lock();
         st.persistent_scanout_bound = false;
@@ -1667,8 +1658,9 @@ impl DrmDevice {
         Some(((ticks as u128 * 1_000_000_000u128) / freq as u128) as u64)
     }
 
-    /// Emit `DRM_EVENT_FLIP_COMPLETE` immediately (for async flips or host unit tests) or pace
-    /// synchronized flips cleanly onto the 60 Hz VBlank grid (`16.667 ms`).
+    /// Emit `DRM_EVENT_FLIP_COMPLETE` immediately when async, in host unit tests, or whenever at
+    /// least [`MIN_FLIP_INTERVAL_NS`] has elapsed since the previous flip; otherwise pace the
+    /// flip onto `last_flip_due_ns + MIN_FLIP_INTERVAL_NS`.
     /// Returns `true` if an event is immediately queued in `cli.events` and waiters should wake.
     pub(crate) fn emit_or_schedule_flip_locked(
         st: &mut DrmCardState,
@@ -1678,16 +1670,13 @@ impl DrmDevice {
     ) -> bool {
         if !is_async {
             if let Some(now_ns) = Self::monotonic_now_ns() {
-                let grid_next =
-                    ((now_ns / VBLANK_PERIOD_NS) + 1).saturating_mul(VBLANK_PERIOD_NS);
-                let due_ns = if st.last_flip_due_ns >= grid_next {
-                    st.last_flip_due_ns.saturating_add(VBLANK_PERIOD_NS)
-                } else {
-                    grid_next
-                };
-                st.last_flip_due_ns = due_ns;
-                st.client_mut(client_key).scheduled_flip = Some((due_ns, user_data));
-                return false;
+                let earliest_ns = st.last_flip_due_ns.saturating_add(MIN_FLIP_INTERVAL_NS);
+                if now_ns < earliest_ns {
+                    st.last_flip_due_ns = earliest_ns;
+                    st.client_mut(client_key).scheduled_flip = Some((earliest_ns, user_data));
+                    return false;
+                }
+                st.last_flip_due_ns = now_ns;
             }
         }
         st.vblank_seq = st.vblank_seq.wrapping_add(1);

@@ -21,6 +21,7 @@ use crate::ipv4::{
     self, transport_checksum_v4, transport_checksum_v6, IPPROTO_TCP, IPV4_DEFAULT_TTL,
 };
 use crate::ipv6::{self, IPV6_DEFAULT_HOP_LIMIT};
+use crate::ring::ByteRing;
 use crate::socket::{
     NetStack, MSG_DONTWAIT, MSG_PEEK, MSG_WAITALL, SHUT_RD, SHUT_RDWR, SHUT_WR,
 };
@@ -60,9 +61,10 @@ pub const TCP_DEFAULT_KEEPIDLE_S: u32 = 7200;
 pub const TCP_DEFAULT_KEEPINTVL_S: u32 = 75;
 pub const TCP_DEFAULT_KEEPCNT: u32 = 9;
 
-/// Default per-socket receive & send buffer sizes (512 KiB for high-BDP HTTPS / Google loads).
-pub const TCP_DEFAULT_RCVBUF: usize = 512 * 1024;
-pub const TCP_DEFAULT_SNDBUF: usize = 512 * 1024;
+/// Default per-socket receive & send buffer sizes (1 MiB for high-BDP HTTPS / loopback loads,
+/// lazily allocated on first write/recv).
+pub const TCP_DEFAULT_RCVBUF: usize = 1024 * 1024;
+pub const TCP_DEFAULT_SNDBUF: usize = 1024 * 1024;
 /// Maximum congestion window (16 MiB).
 pub const TCP_MAX_CWND: u32 = 16 * 1024 * 1024;
 /// Initial RTO in milliseconds.
@@ -332,116 +334,7 @@ impl TcpHeader {
     }
 }
 
-/// Fast slice-memcpy circular byte ring buffer (zero `unsafe`, lazy backing allocation).
-struct ByteRing {
-    buf: Vec<u8>,
-    cap: usize,
-    head: usize,
-    len: usize,
-}
-
-impl ByteRing {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            cap,
-            head: 0,
-            len: 0,
-        }
-    }
-
-    #[inline]
-    fn capacity(&self) -> usize {
-        self.cap
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline]
-    fn free_space(&self) -> usize {
-        self.cap.saturating_sub(self.len)
-    }
-
-    fn set_capacity_if_empty(&mut self, new_cap: usize) {
-        if self.len == 0 {
-            self.cap = new_cap;
-            self.head = 0;
-            if !self.buf.is_empty() {
-                self.buf.resize(new_cap, 0);
-            }
-        }
-    }
-
-    /// Bulk-write bytes from `src` using at most two `copy_from_slice` operations.
-    #[inline]
-    fn write_bytes(&mut self, src: &[u8]) -> usize {
-        if self.cap == 0 || src.is_empty() {
-            return 0;
-        }
-        let avail = self.cap - self.len;
-        let to_write = src.len().min(avail);
-        if to_write == 0 {
-            return 0;
-        }
-        if self.buf.is_empty() {
-            self.buf = vec![0u8; self.cap];
-        }
-        let tail = (self.head + self.len) % self.cap;
-        let first = to_write.min(self.cap - tail);
-        self.buf[tail..tail + first].copy_from_slice(&src[..first]);
-        let second = to_write - first;
-        if second > 0 {
-            self.buf[..second].copy_from_slice(&src[first..to_write]);
-        }
-        self.len += to_write;
-        to_write
-    }
-
-    /// Bulk-read bytes into `dst` using at most two `copy_from_slice` operations.
-    #[inline]
-    fn read_bytes(&mut self, dst: &mut [u8]) -> usize {
-        if self.len == 0 || dst.is_empty() {
-            return 0;
-        }
-        let to_read = dst.len().min(self.len);
-        let first = to_read.min(self.cap - self.head);
-        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
-        let second = to_read - first;
-        if second > 0 {
-            dst[first..to_read].copy_from_slice(&self.buf[..second]);
-        }
-        self.head = (self.head + to_read) % self.cap;
-        self.len -= to_read;
-        if self.len == 0 {
-            self.head = 0;
-        }
-        to_read
-    }
-
-    /// Peek up to `dst.len()` bytes without consuming or allocating.
-    #[inline]
-    fn peek_bytes(&self, dst: &mut [u8]) -> usize {
-        if self.len == 0 || dst.is_empty() {
-            return 0;
-        }
-        let to_read = dst.len().min(self.len);
-        let first = to_read.min(self.cap - self.head);
-        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
-        let second = to_read - first;
-        if second > 0 {
-            dst[first..to_read].copy_from_slice(&self.buf[..second]);
-        }
-        to_read
-    }
-}
+// `ByteRing` is shared with `crate::unix` via `crate::ring::ByteRing`.
 
 fn parse_tcp_options(bytes: &[u8]) -> TcpOptions {
     let mut opts = TcpOptions::default();
@@ -1676,9 +1569,7 @@ impl TcpInner {
             let take = slice.len().min(space);
             if take == 0 {
                 self.ooo_segments.insert(self.rcv_nxt, slice.to_vec());
-                r20_core::perf::PERF
-                    .tcp_ooo_pkts
-                    .fetch_add(1, Ordering::Relaxed);
+                r20_core::perf::inc(&r20_core::perf::PERF.tcp_ooo_pkts);
                 break;
             }
             let written = self.recv_buf.write_bytes(&slice[..take]);
@@ -1896,6 +1787,13 @@ pub struct TcpSocket {
     tx_wait: NetWaitQueue,
     accept_wait: NetWaitQueue,
     connect_wait: NetWaitQueue,
+}
+
+/// Result of attempting direct zero-packet loopback TCP send into a paired peer's `recv_buf`.
+enum LoopbackSend {
+    Sent(usize),
+    WouldBlock(Arc<TcpSocket>, Option<u64>),
+    Fallback,
 }
 
 impl TcpSocket {
@@ -2238,15 +2136,21 @@ impl TcpSocket {
     /// TCP connections when loopback is neither paused nor fault-filtered.
     ///
     /// Acquires `(self.inner, peer.inner)` atomically in canonical pointer-address order so
-    /// peer window/sequence state and sender sequence/window/CUBIC state update in one
-    /// critical section with zero SMP race windows and zero deadlock risk.
+    /// peer window/sequence state and sender sequence/window state update in one critical section
+    /// with zero SMP race windows and zero deadlock risk.
+    ///
+    /// Returns:
+    /// - `LoopbackSend::Sent(n)`: `n` bytes delivered directly into peer `recv_buf`.
+    /// - `LoopbackSend::WouldBlock(peer, timeout_ns)`: peer `recv_buf` is full; caller should wait
+    ///   for the peer reader to drain instead of dropping back to slow IPv4/checksum framing.
+    /// - `LoopbackSend::Fallback`: not eligible for loopback fast-path; use standard TCP path.
     fn try_loopback_fast_send(
         self: &Arc<Self>,
         stack: &Arc<NetStack>,
         data: &[u8],
-    ) -> Option<usize> {
+    ) -> LoopbackSend {
         if !stack.loopback().fast_path_allowed() {
-            return None;
+            return LoopbackSend::Fallback;
         }
         let (rev_tuple, cached_peer) = {
             let inner = self.inner.lock();
@@ -2259,7 +2163,7 @@ impl TcpSocket {
                 || inner.fin_pending
                 || inner.so_error != 0
             {
-                return None;
+                return LoopbackSend::Fallback;
             }
             let rev = TcpFourTuple {
                 local_ip: inner.remote_ip,
@@ -2270,17 +2174,19 @@ impl TcpSocket {
             (rev, inner.loopback_peer.clone())
         };
 
-        let peer = cached_peer
+        let Some(peer) = cached_peer
             .and_then(|w| w.upgrade())
-            .or_else(|| stack.tcp_table().lookup_conn(rev_tuple))?;
+            .or_else(|| stack.tcp_table().lookup_conn(rev_tuple))
+        else {
+            return LoopbackSend::Fallback;
+        };
 
         // Reject self-connected loopback sockets so we never double-lock the same mutex.
         if Arc::ptr_eq(self, &peer) {
-            return None;
+            return LoopbackSend::Fallback;
         }
 
-        let now_ms = stack.now_ns() / 1_000_000;
-        let written_opt: Option<usize> = {
+        let outcome = {
             // Canonical pointer-address lock ordering across all TcpSocket pairs (deadlock-free).
             let self_addr = Arc::as_ptr(self) as usize;
             let peer_addr = Arc::as_ptr(&peer) as usize;
@@ -2294,7 +2200,12 @@ impl TcpSocket {
                 (s, p)
             };
 
-            s_guard.loopback_peer = Some(Arc::downgrade(&peer));
+            if s_guard.loopback_peer.is_none() {
+                s_guard.loopback_peer = Some(Arc::downgrade(&peer));
+            }
+            if p_guard.loopback_peer.is_none() {
+                p_guard.loopback_peer = Some(Arc::downgrade(self));
+            }
 
             if s_guard.state != TcpState::Established
                 || !s_guard.send_buf.is_empty()
@@ -2308,43 +2219,35 @@ impl TcpSocket {
                 || p_guard.shut_rd
                 || p_guard.user_closed
             {
-                None
+                LoopbackSend::Fallback
             } else {
-                let eff_wnd = s_guard.snd_wnd.min(s_guard.cubic.cwnd()) as usize;
-                let take = data.len().min(eff_wnd);
-                if take == 0 {
-                    None
-                } else {
-                    let written = p_guard.recv_buf.write_bytes(&data[..take]);
-                    if written > 0 {
-                        let w32 = written as u32;
-                        p_guard.rcv_nxt = p_guard.rcv_nxt.wrapping_add(w32);
-                        let new_free = p_guard.recv_buf.free_space() as u32;
-                        p_guard.rcv_wnd_advertised = new_free;
+                let written = p_guard.recv_buf.write_bytes(data);
+                if written > 0 {
+                    let w32 = written as u32;
+                    p_guard.rcv_nxt = p_guard.rcv_nxt.wrapping_add(w32);
+                    let new_free = p_guard.recv_buf.free_space() as u32;
+                    p_guard.rcv_wnd_advertised = new_free;
 
-                        s_guard.snd_una = s_guard.snd_una.wrapping_add(w32);
-                        s_guard.snd_nxt = s_guard.snd_nxt.wrapping_add(w32);
-                        s_guard.snd_wnd = new_free;
-                        s_guard.snd_wl1 = p_guard.snd_nxt;
-                        s_guard.snd_wl2 = s_guard.snd_una;
-                        let ack_num = s_guard.snd_una;
-                        s_guard.cubic.on_ack(ack_num, w32, now_ms);
-                        Some(written)
-                    } else {
-                        p_guard.rcv_wnd_advertised = 0;
-                        s_guard.snd_wnd = 0;
-                        None
-                    }
+                    s_guard.snd_una = s_guard.snd_una.wrapping_add(w32);
+                    s_guard.snd_nxt = s_guard.snd_nxt.wrapping_add(w32);
+                    s_guard.snd_wnd = new_free;
+                    s_guard.snd_wl1 = p_guard.snd_nxt;
+                    s_guard.snd_wl2 = s_guard.snd_una;
+                    LoopbackSend::Sent(written)
+                } else {
+                    p_guard.rcv_wnd_advertised = 0;
+                    s_guard.snd_wnd = 0;
+                    LoopbackSend::WouldBlock(Arc::clone(&peer), s_guard.snd_timeout_ns)
                 }
             }
         };
 
-        if let Some(n) = written_opt {
+        if let LoopbackSend::Sent(n) = outcome {
             if n > 0 {
                 peer.rx_wait.wake_all();
             }
         }
-        written_opt
+        outcome
     }
 
     pub fn send(self: &Arc<Self>, buf: &[u8], flags: u32, nonblock: bool) -> SysResult<usize> {
@@ -2352,10 +2255,34 @@ impl TcpSocket {
             return Ok(0);
         }
         let stack = self.stack.upgrade().ok_or(Errno::ENETDOWN)?;
-        if let Some(n) = self.try_loopback_fast_send(&stack, buf) {
-            return Ok(n);
-        }
         let dontwait = nonblock || (flags & MSG_DONTWAIT) != 0;
+
+        loop {
+            match self.try_loopback_fast_send(&stack, buf) {
+                LoopbackSend::Sent(n) => return Ok(n),
+                LoopbackSend::WouldBlock(peer, timeout_ns) => {
+                    if dontwait {
+                        // Preserve POSIX non-blocking `SO_SNDBUF` queuing semantics when peer
+                        // `recv_buf` is momentarily full (fallback queues into `self.send_buf`).
+                        break;
+                    }
+                    self.tx_wait.wait_until_with(
+                        || {
+                            let p = peer.inner.lock();
+                            p.recv_buf.free_space() > 0
+                                || p.shut_rd
+                                || p.user_closed
+                                || p.state != TcpState::Established
+                        },
+                        || {},
+                        timeout_ns,
+                        false,
+                    )?;
+                    continue;
+                }
+                LoopbackSend::Fallback => break,
+            }
+        }
 
         let mut total_written = 0usize;
         loop {
@@ -2447,6 +2374,7 @@ impl TcpSocket {
         let mut total_read = 0usize;
         loop {
             let mut win_update: Option<TxSegment> = None;
+            let mut wake_loopback_tx: Option<Arc<TcpSocket>> = None;
             let mut wake_rx_fin = false;
             let (timeout_ns, poll_nics) = {
                 let mut inner = self.inner.lock();
@@ -2464,47 +2392,78 @@ impl TcpSocket {
                         if fin_consumed {
                             wake_rx_fin = true;
                         }
-                        // Trigger Window Update ACK on zero-window reopen, small-window reopen,
-                        // mid-window drain (>= min(32 KiB, rcvbuf/4)), or newly consumed OOO/FIN.
-                        let new_win_raw = inner.rcv_window_raw(false);
-                        let new_adv = if inner.wscale_enabled {
-                            (new_win_raw as u32) << inner.rcv_wscale
-                        } else {
-                            new_win_raw as u32
-                        };
-                        let mss32 = (inner.mss.max(TCP_MIN_MSS)) as u32;
-                        let half_buf = (inner.rcvbuf_size as u32) / 2;
-                        let quarter_buf = ((inner.rcvbuf_size as u32) / 4)
-                            .min(32 * 1024)
-                            .max(mss32.saturating_mul(2))
-                            .min(half_buf.max(1024));
-                        let small_step = mss32.saturating_mul(2).min(half_buf).max(1024);
-                        let should_update = fin_consumed
-                            || (ooo_adv && inner.recv_buf.free_space() > 0)
-                            || (old_adv == 0 && new_adv >= mss32.min(half_buf).max(1024))
-                            || (old_adv < mss32.saturating_mul(4)
-                                && new_adv >= old_adv.saturating_add(small_step))
-                            || new_adv >= old_adv.saturating_add(quarter_buf);
-                        if should_update
-                            && matches!(
-                                inner.state,
-                                TcpState::Established
-                                    | TcpState::FinWait1
-                                    | TcpState::FinWait2
-                                    | TcpState::CloseWait
-                                    | TcpState::Closing
-                                    | TcpState::TimeWait
-                            )
+                        // Fast loopback peer wakeup: skip constructing/transmitting an IPv4 Window
+                        // Update packet ONLY when peer is in direct fast-path (zero-window
+                        // recovery with queued `send_buf` still emits standard Window Update ACKs).
+                        let fast_lo_peer = if !ooo_adv
+                            && !fin_consumed
+                            && old_adv > 0
+                            && inner.local_ip.is_loopback()
+                            && inner.remote_ip.is_loopback()
+                            && inner.state == TcpState::Established
+                            && stack
+                                .as_ref()
+                                .map_or(false, |s| s.loopback().fast_path_allowed())
                         {
-                            let seq = inner.snd_nxt;
-                            let ack_opts = inner.build_sack_options();
-                            win_update = Some(inner.make_segment(seq, TCP_ACK, &ack_opts, &[]));
+                            inner.loopback_peer.as_ref().and_then(|w| w.upgrade())
+                        } else {
+                            None
+                        };
+                        if let Some(lp) = fast_lo_peer {
+                            inner.rcv_wnd_advertised = inner.recv_buf.free_space() as u32;
+                            wake_loopback_tx = Some(lp);
+                        } else {
+                            // Also wake any loopback sender parked on `WouldBlock` when reopening
+                            // from zero window while still emitting the RFC Window Update ACK.
+                            if inner.local_ip.is_loopback() && inner.remote_ip.is_loopback() {
+                                wake_loopback_tx =
+                                    inner.loopback_peer.as_ref().and_then(|w| w.upgrade());
+                            }
+                            // Trigger Window Update ACK on zero-window reopen, small-window reopen,
+                            // mid-window drain (>= min(32 KiB, rcvbuf/4)), or newly consumed OOO/FIN.
+                            let new_win_raw = inner.rcv_window_raw(false);
+                            let new_adv = if inner.wscale_enabled {
+                                (new_win_raw as u32) << inner.rcv_wscale
+                            } else {
+                                new_win_raw as u32
+                            };
+                            let mss32 = (inner.mss.max(TCP_MIN_MSS)) as u32;
+                            let half_buf = (inner.rcvbuf_size as u32) / 2;
+                            let quarter_buf = ((inner.rcvbuf_size as u32) / 4)
+                                .min(32 * 1024)
+                                .max(mss32.saturating_mul(2))
+                                .min(half_buf.max(1024));
+                            let small_step = mss32.saturating_mul(2).min(half_buf).max(1024);
+                            let should_update = fin_consumed
+                                || (ooo_adv && inner.recv_buf.free_space() > 0)
+                                || (old_adv == 0 && new_adv >= mss32.min(half_buf).max(1024))
+                                || (old_adv < mss32.saturating_mul(4)
+                                    && new_adv >= old_adv.saturating_add(small_step))
+                                || new_adv >= old_adv.saturating_add(quarter_buf);
+                            if should_update
+                                && matches!(
+                                    inner.state,
+                                    TcpState::Established
+                                        | TcpState::FinWait1
+                                        | TcpState::FinWait2
+                                        | TcpState::CloseWait
+                                        | TcpState::Closing
+                                        | TcpState::TimeWait
+                                )
+                            {
+                                let seq = inner.snd_nxt;
+                                let ack_opts = inner.build_sack_options();
+                                win_update = Some(inner.make_segment(seq, TCP_ACK, &ack_opts, &[]));
+                            }
                         }
                     }
                 }
 
                 if total_read > 0 && (!waitall || total_read == buf.len()) {
                     drop(inner);
+                    if let Some(lp) = wake_loopback_tx {
+                        lp.tx_wait.wake_all();
+                    }
                     if let (Some(st), Some(wu)) = (&stack, win_update) {
                         let _ = transmit_ip_packet(st, wu.dst_ip, wu.ip_packet);
                     }
@@ -2592,6 +2551,7 @@ impl TcpSocket {
         let mut tx_batch = Vec::new();
         let mut unreg_listen: Option<u16> = None;
         let mut unreg_conn: Option<TcpFourTuple> = None;
+        let mut wake_lo_peer: Option<Arc<TcpSocket>> = None;
 
         {
             let mut inner = self.inner.lock();
@@ -2603,6 +2563,9 @@ impl TcpSocket {
                     inner.shut_wr = true;
                 }
                 _ => return Err(Errno::EINVAL),
+            }
+            if inner.shut_rd {
+                wake_lo_peer = inner.loopback_peer.as_ref().and_then(|w| w.upgrade());
             }
 
             if inner.shut_wr {
@@ -2641,6 +2604,9 @@ impl TcpSocket {
             transmit_batch(&st, tx_batch);
         }
 
+        if let Some(lp) = wake_lo_peer {
+            lp.tx_wait.wake_all();
+        }
         self.rx_wait.wake_all();
         self.tx_wait.wake_all();
         self.accept_wait.wake_all();
@@ -2655,6 +2621,7 @@ impl TcpSocket {
         let mut unreg_listen: Option<u16> = None;
         let mut unreg_conn: Option<TcpFourTuple> = None;
         let mut pending_children: Vec<Arc<TcpSocket>> = Vec::new();
+        let wake_lo_peer: Option<Arc<TcpSocket>>;
 
         {
             let mut inner = self.inner.lock();
@@ -2664,6 +2631,7 @@ impl TcpSocket {
             inner.user_closed = true;
             inner.shut_rd = true;
             inner.shut_wr = true;
+            wake_lo_peer = inner.loopback_peer.as_ref().and_then(|w| w.upgrade());
 
             match inner.state {
                 TcpState::Listen => {
@@ -2737,6 +2705,9 @@ impl TcpSocket {
             child.abort_reset();
         }
 
+        if let Some(lp) = wake_lo_peer {
+            lp.tx_wait.wake_all();
+        }
         self.rx_wait.wake_all();
         self.tx_wait.wake_all();
         self.accept_wait.wake_all();
@@ -3279,9 +3250,7 @@ impl TcpSocket {
                                             (seg.seq, seg.flags, seg.opts, seg.data.clone());
                                         inner.retransmit_count += 1;
                                         inner.fast_retransmit_count += 1;
-                                        r20_core::perf::PERF
-                                            .tcp_retransmits
-                                            .fetch_add(1, Ordering::Relaxed);
+                                        r20_core::perf::inc(&r20_core::perf::PERF.tcp_retransmits);
                                         let tx = inner.make_segment(fseq, fflags, &fopts, &fdata);
                                         tx_batch.push(tx);
                                     }
@@ -3532,9 +3501,7 @@ impl TcpSocket {
                             let (fseq, fflags, fopts, fdata) =
                                 (front.seq, front.flags, front.opts, front.data.clone());
                             inner.retransmit_count += 1;
-                            r20_core::perf::PERF
-                                .tcp_retransmits
-                                .fetch_add(1, Ordering::Relaxed);
+                            r20_core::perf::inc(&r20_core::perf::PERF.tcp_retransmits);
                             let tx = inner.make_segment(fseq, fflags, &fopts, &fdata);
                             tx_batch.push(tx);
                             inner.rto_deadline_ns = now_ns.saturating_add(rto_ns);

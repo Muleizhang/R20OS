@@ -68,15 +68,14 @@ impl PageTableOps for MockPageTable {
         if !va.is_page_aligned() || !pa.is_page_aligned() {
             return Err(Errno::EINVAL);
         }
-        // Reject mapping over an existing 4K or 2M mapping to catch double-map bugs.
+        // Reject mapping a 4 KiB page directly over an unsplit 2 MiB huge mapping.
+        // Overwriting an existing 4 KiB PTE in-place is permitted (matches all 4 arch HALs,
+        // enabling single-walk in-place COW PTE replacement).
         let huge_base = va.align_down(HUGE_PAGE_SIZE as u64).as_u64();
         if let Some(e) = self.entries.get(&huge_base) {
             if e.is_huge {
                 return Err(Errno::EEXIST);
             }
-        }
-        if self.entries.contains_key(&va.as_u64()) {
-            return Err(Errno::EEXIST);
         }
         self.entries.insert(
             va.as_u64(),

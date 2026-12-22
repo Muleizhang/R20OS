@@ -25,10 +25,20 @@ struct DcacheKey {
     name: String,
 }
 
+/// Immutable file-type classification cached alongside a dentry (POSIX forbids mutating an
+/// existing inode's file type without unlink + recreate, which invalidates the dentry).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct DcacheKind {
+    pub known: bool,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+}
+
 #[derive(Clone)]
 struct DcacheEntry {
     key: DcacheKey,
     inode: Arc<dyn InodeOps>,
+    kind: DcacheKind,
     mount_gen: u64,
     last_used: u64,
 }
@@ -100,15 +110,14 @@ impl Dcache {
         ((h ^ (h >> 32)) as usize) & (DCACHE_SHARDS - 1)
     }
 
-    /// Look up a cached child inode. Validates `mount_gen` so stale entries across mount/umount
-    /// are never returned.
-    pub fn get(
+    /// Look up a cached child inode plus its cached immutable file-type flags.
+    pub fn get_with_kind(
         &self,
         mount_id: u64,
         parent_ino: InodeId,
         name: &str,
         mount_gen: u64,
-    ) -> Option<Arc<dyn InodeOps>> {
+    ) -> Option<(Arc<dyn InodeOps>, DcacheKind)> {
         let idx = Self::shard_index(mount_id, parent_ino, name);
         let shard = self.shards[idx].read();
         for entry in &shard.entries {
@@ -118,21 +127,35 @@ impl Dcache {
                 && entry.key.name == name
             {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(entry.inode.clone());
+                return Some((entry.inode.clone(), entry.kind));
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
-    /// Insert or update a cached dentry in its shard, evicting the oldest entry if full.
-    pub fn insert(
+    /// Look up a cached child inode. Validates `mount_gen` so stale entries across mount/umount
+    /// are never returned.
+    pub fn get(
+        &self,
+        mount_id: u64,
+        parent_ino: InodeId,
+        name: &str,
+        mount_gen: u64,
+    ) -> Option<Arc<dyn InodeOps>> {
+        self.get_with_kind(mount_id, parent_ino, name, mount_gen)
+            .map(|(inode, _)| inode)
+    }
+
+    /// Insert or update a cached dentry with file-type flags, evicting the oldest entry if full.
+    pub fn insert_with_kind(
         &self,
         mount_id: u64,
         parent_ino: InodeId,
         name: &str,
         mount_gen: u64,
         inode: Arc<dyn InodeOps>,
+        kind: DcacheKind,
     ) {
         let idx = Self::shard_index(mount_id, parent_ino, name);
         let tick = self.clock.fetch_add(1, Ordering::Relaxed);
@@ -142,6 +165,7 @@ impl Dcache {
             e.key.mount_id == mount_id && e.key.parent_ino == parent_ino && e.key.name == name
         }) {
             existing.inode = inode;
+            existing.kind = kind;
             existing.mount_gen = mount_gen;
             existing.last_used = tick;
             return;
@@ -169,10 +193,30 @@ impl Dcache {
                 name: String::from(name),
             },
             inode,
+            kind,
             mount_gen,
             last_used: tick,
         });
         self.insertions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Insert or update a cached dentry in its shard, evicting the oldest entry if full.
+    pub fn insert(
+        &self,
+        mount_id: u64,
+        parent_ino: InodeId,
+        name: &str,
+        mount_gen: u64,
+        inode: Arc<dyn InodeOps>,
+    ) {
+        self.insert_with_kind(
+            mount_id,
+            parent_ino,
+            name,
+            mount_gen,
+            inode,
+            DcacheKind::default(),
+        );
     }
 
     /// Invalidate a specific `(mount_id, parent_ino, name)` entry.

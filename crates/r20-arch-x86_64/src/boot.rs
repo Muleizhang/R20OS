@@ -44,7 +44,7 @@ const MB_FLAG_MMAP: u32 = 1 << 6;
 
 const LOW_MEM_RESERVE_END: u64 = 0x0010_0000; // Reserve first 1 MiB (BIOS/EBDA/AP trampoline)
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-const HHDM_BOOT_LIMIT: u64 = 0x2_0000_0000; // 8 GiB mapped directly in boot page tables
+const HHDM_BOOT_LIMIT: u64 = 0x4_0000_0000; // 16 GiB mapped directly in boot page tables (covers -m 8G..14G Q35 high RAM)
 
 /// Raw Multiboot v1 information structure header passed via physical pointer in EBX.
 #[repr(C)]
@@ -295,10 +295,10 @@ _start:
     decl %ecx
     jnz 1b
 
-    /* PDPT_hhdm[0..7] -> 8 contiguous PD pages covering 0..8 GiB */
+    /* PDPT_hhdm[0..15] -> 16 contiguous PD pages covering 0..16 GiB */
     movl $(r20_boot_pdpt_hhdm + PA_ADDEND), %edi
     movl $(r20_boot_pd_hhdm + PA_ADDEND + 0x003), %eax
-    movl $8, %ecx
+    movl $16, %ecx
 2:
     movl %eax, 0(%edi)
     movl $0, 4(%edi)
@@ -307,11 +307,11 @@ _start:
     decl %ecx
     jnz 2b
 
-    /* PD_hhdm[0..4095]: 0..2.75 GiB WB (0x183), 2.75..4 GiB UC/MMIO (0x19B), 4..8 GiB WB (0x183) */
+    /* PD_hhdm[0..8191]: 0..2.75 GiB WB (0x183), 2.75..4 GiB UC/MMIO (0x19B), 4..16 GiB WB (0x183) */
     movl $(r20_boot_pd_hhdm + PA_ADDEND), %edi
     xorl %eax, %eax
     xorl %ebx, %ebx
-    movl $4096, %ecx
+    movl $8192, %ecx
 3:
     movl %eax, %edx
     testl %ebx, %ebx
@@ -429,7 +429,7 @@ r20_boot_stack_bottom:
     .globl r20_boot_stack_top
 r20_boot_stack_top:
 
-    /* Static 4 KiB-aligned early boot page tables in .bss (36 KiB total) */
+    /* Static 4 KiB-aligned early boot page tables in .bss (88 KiB total) */
     .section .bss, "aw", @nobits
     .align 4096
 r20_boot_pml4:
@@ -441,7 +441,7 @@ r20_boot_pd_id:
 r20_boot_pdpt_hhdm:
     .space 4096
 r20_boot_pd_hhdm:
-    .space 32768               /* 8 PDs = 8 GiB HHDM */
+    .space 65536               /* 16 PDs = 16 GiB HHDM */
 r20_boot_pdpt_k:
     .space 4096
 r20_boot_pd_k:

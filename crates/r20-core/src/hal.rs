@@ -297,10 +297,32 @@ pub trait PageTableOps: Send + Sync {
     /// Map (or atomically update in-place) a single 4 KiB page at `va` -> `pa` with `flags`.
     /// Returns `Err(Errno::EEXIST)` only if a 2 MiB huge mapping covers `va` and is not split.
     fn map_4k(&mut self, va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> SysResult<()>;
+    /// Batch-map `pas.len()` contiguous 4 KiB pages starting at `start_va` with identical `flags`.
+    /// Architecture implementations override this to amortize upper-level page table walks.
+    fn map_4k_batch(
+        &mut self,
+        start_va: VirtAddr,
+        pas: &[PhysAddr],
+        flags: PageFlags,
+    ) -> SysResult<()> {
+        for (i, &pa) in pas.iter().enumerate() {
+            let va = VirtAddr::new(start_va.as_u64() + (i * crate::addr::PAGE_SIZE) as u64);
+            self.map_4k(va, pa, flags)?;
+        }
+        Ok(())
+    }
     /// Map a 2 MiB huge page at `va` -> `pa` with `flags` (`PageFlags::HUGE` implied).
     fn map_2m(&mut self, va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> SysResult<()>;
     /// Unmap a 4 KiB page at `va`, returning its previously mapped physical address.
     fn unmap_4k(&mut self, va: VirtAddr) -> SysResult<PhysAddr>;
+    /// Batch-unmap `num_pages` contiguous 4 KiB pages starting at `start_va` WITHOUT issuing
+    /// per-page local TLB invalidations; the caller MUST flush the affected range via `TlbBatch`.
+    fn unmap_4k_range_no_tlb(&mut self, start_va: VirtAddr, num_pages: usize) {
+        for i in 0..num_pages {
+            let va = VirtAddr::new(start_va.as_u64() + (i * crate::addr::PAGE_SIZE) as u64);
+            let _ = self.unmap_4k(va);
+        }
+    }
     /// Unmap a 2 MiB huge page at `va`, returning its previously mapped physical address.
     fn unmap_2m(&mut self, va: VirtAddr) -> SysResult<PhysAddr>;
     /// Split a 2 MiB huge page mapping covering `va` into 512 4 KiB mappings.

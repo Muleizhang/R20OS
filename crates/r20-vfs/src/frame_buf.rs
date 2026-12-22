@@ -73,6 +73,7 @@ fn alloc_heap_frame() -> SysResult<FrameRef> {
     ))
 }
 
+#[cfg(not(target_os = "none"))]
 #[inline]
 fn is_heap_frame(pa: PhysAddr) -> bool {
     HEAP_FRAME_REFS.lock().contains_key(&pa.as_u64())
@@ -99,6 +100,17 @@ pub fn alloc_page_frame() -> SysResult<FrameRef> {
     alloc_heap_frame()
 }
 
+/// Allocate an unzeroed 4 KiB refcounted [`FrameRef`] when the caller immediately overwrites all
+/// `PAGE_SIZE` bytes (eliminates redundant 4 KiB `memset(0)` on full-page ext4/mmap loads).
+pub fn alloc_page_frame_unzeroed() -> SysResult<FrameRef> {
+    if use_kernel_frame_alloc() {
+        if let Some(fa) = KernelServices::frame_alloc() {
+            return fa.alloc_4k();
+        }
+    }
+    alloc_heap_frame()
+}
+
 /// Return the kernel virtual pointer corresponding to a 4 KiB [`FrameRef`].
 ///
 /// Returns `None` if the frame is unmanaged/invalid or cannot be safely mapped on this target.
@@ -108,20 +120,26 @@ pub fn frame_virt_ptr(frame: &FrameRef) -> Option<*mut u8> {
     if pa.is_null() {
         return None;
     }
-    if is_heap_frame(pa) {
-        return Some(pa.as_u64() as usize as *mut u8);
-    }
-    if cfg!(target_os = "none") {
+    // On bare-metal kernel targets (`target_os = "none"`), physical frames are always backed by
+    // the kernel buddy allocator via HHDM — skip `HEAP_FRAME_REFS.lock()` completely!
+    #[cfg(target_os = "none")]
+    {
         let hhdm = KernelServices::hal()
             .map(|h| h.hhdm_offset())
             .or_else(|| KernelServices::boot_info().map(|b| b.hhdm_offset))
             .unwrap_or(0);
         return Some(pa.to_virt(hhdm).as_u64() as usize as *mut u8);
     }
-    if let Some(hal) = KernelServices::hal() {
-        return Some(pa.to_virt(hal.hhdm_offset()).as_u64() as usize as *mut u8);
+    #[cfg(not(target_os = "none"))]
+    {
+        if is_heap_frame(pa) {
+            return Some(pa.as_u64() as usize as *mut u8);
+        }
+        if let Some(hal) = KernelServices::hal() {
+            return Some(pa.to_virt(hal.hhdm_offset()).as_u64() as usize as *mut u8);
+        }
+        None
     }
-    None
 }
 
 /// Read bytes from `frame` at `[offset..offset + dst.len()]`.

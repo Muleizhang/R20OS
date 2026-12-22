@@ -18,6 +18,8 @@ pub mod types;
 pub mod usercopy;
 
 #[cfg(test)]
+mod test_fallbacks;
+#[cfg(test)]
 mod tests;
 
 use alloc::sync::Arc;

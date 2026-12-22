@@ -141,6 +141,40 @@ pub fn write_user_val<T: Pod>(user_dst: VirtAddr, val: &T) -> SysResult<()> {
     Ok(())
 }
 
+/// Stack-buffered fast path for reading a NUL-terminated user UTF-8 string with zero heap
+/// allocation for common paths (`<= 256` bytes), falling back to [`read_user_cstr`] for longer
+/// or page-boundary-crossing strings.
+pub fn with_user_cstr<R>(
+    user_ptr: VirtAddr,
+    max_len: usize,
+    f: impl FnOnce(&str) -> SysResult<R>,
+) -> SysResult<R> {
+    if user_ptr.is_null() {
+        return Err(Errno::EFAULT);
+    }
+    let limit = max_len.min(PATH_MAX);
+    const STACK_CAP: usize = 256;
+    let page_rem = 4096usize - user_ptr.page_offset();
+    let probe = STACK_CAP.min(limit).min(page_rem);
+    if probe > 0 {
+        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); STACK_CAP];
+        let ptr = raw.as_mut_ptr() as *mut u8;
+        // Zero-init only if needed; `copy_from_user` writes all `probe` bytes on `Ok`.
+        let slice = unsafe {
+            core::ptr::write_bytes(ptr, 0, probe);
+            core::slice::from_raw_parts_mut(ptr, probe)
+        };
+        if copy_from_user(slice, user_ptr).is_ok() {
+            if let Some(nul) = slice.iter().position(|&b| b == 0) {
+                let s = core::str::from_utf8(&slice[..nul]).map_err(|_| Errno::EINVAL)?;
+                return f(s);
+            }
+        }
+    }
+    let owned = read_user_cstr(user_ptr, max_len)?;
+    f(&owned)
+}
+
 /// Read a NUL-terminated UTF-8/byte string from user space (up to `max_len` bytes).
 pub fn read_user_cstr(user_ptr: VirtAddr, max_len: usize) -> SysResult<String> {
     if user_ptr.is_null() {

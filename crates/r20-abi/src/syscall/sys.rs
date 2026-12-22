@@ -23,24 +23,42 @@ use crate::usercopy::{copy_from_user, copy_to_user, read_user_val, write_user_va
 
 static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
-/// Generate a 64-bit SplitMix64 entropy word mixed with hardware ticks.
-pub fn next_random_u64() -> u64 {
-    let tick_mix = KernelServices::hal().map(|h| h.ticks()).unwrap_or(0);
-    let mut z = PRNG_STATE
-        .fetch_add(0x9e37_79b9_7f4a_7c15 ^ tick_mix.rotate_left(17), Ordering::Relaxed)
-        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+#[inline(always)]
+fn splitmix64_mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
 
+/// Generate a 64-bit SplitMix64 entropy word mixed with hardware ticks.
+pub fn next_random_u64() -> u64 {
+    let tick_mix = KernelServices::hal().map(|h| h.ticks()).unwrap_or(0);
+    let z = PRNG_STATE
+        .fetch_add(0x9e37_79b9_7f4a_7c15 ^ tick_mix.rotate_left(17), Ordering::Relaxed)
+        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+    splitmix64_mix(z)
+}
+
 pub fn fill_random_bytes(dst: &mut [u8]) {
-    let mut i = 0;
-    while i < dst.len() {
-        let word = next_random_u64().to_le_bytes();
-        let take = (dst.len() - i).min(8);
-        dst[i..i + take].copy_from_slice(&word[..take]);
-        i += take;
+    if dst.is_empty() {
+        return;
+    }
+    // Single hardware tick sample + single atomic RMW per call (eliminates N per-word atomics).
+    let words = ((dst.len() + 7) / 8) as u64;
+    let tick_mix = KernelServices::hal().map(|h| h.ticks()).unwrap_or(0);
+    let step = 0x9e37_79b9_7f4a_7c15u64;
+    let mut state = PRNG_STATE
+        .fetch_add(step.wrapping_mul(words) ^ tick_mix.rotate_left(17), Ordering::Relaxed)
+        .wrapping_add(step);
+    let mut chunks = dst.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        chunk.copy_from_slice(&splitmix64_mix(state).to_le_bytes());
+        state = state.wrapping_add(step);
+    }
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        let word = splitmix64_mix(state).to_le_bytes();
+        rem.copy_from_slice(&word[..rem.len()]);
     }
 }
 
@@ -225,6 +243,13 @@ pub fn sys_getrandom(buf_ptr: usize, buflen: usize, flags: u32) -> SysResult<usi
         return Ok(0);
     }
     let len = buflen.min(1024 * 1024);
+    const STACK_RAND: usize = 512;
+    if len <= STACK_RAND {
+        let mut sbuf = [0u8; STACK_RAND];
+        fill_random_bytes(&mut sbuf[..len]);
+        copy_to_user(VirtAddr::new(buf_ptr as u64), &sbuf[..len])?;
+        return Ok(len);
+    }
     let mut kbuf = vec![0u8; len];
     fill_random_bytes(&mut kbuf);
     copy_to_user(VirtAddr::new(buf_ptr as u64), &kbuf)?;

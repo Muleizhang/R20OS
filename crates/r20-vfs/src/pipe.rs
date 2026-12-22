@@ -415,6 +415,10 @@ impl FileOps for PipeRead {
         splice(self, None, dst, None, len, 0)
     }
 
+    fn tee_to(&self, dst: &dyn FileOps, len: usize) -> SysResult<usize> {
+        tee(self, dst, len, 0)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

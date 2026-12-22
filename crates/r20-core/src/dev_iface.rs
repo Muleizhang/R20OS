@@ -59,6 +59,16 @@ pub trait NetDevice: Send + Sync {
         }
         processed
     }
+    /// Extended zero-allocation batch poll also reporting whether hardware validated L4 checksums
+    /// (`csum_valid == true` when e.g. `VIRTIO_NET_HDR_F_DATA_VALID` or `NEEDS_CSUM` is set).
+    fn rx_poll_batch_ex(
+        &self,
+        queue: usize,
+        budget: usize,
+        on_frame: &mut dyn FnMut(&[u8], bool),
+    ) -> usize {
+        self.rx_poll_batch(queue, budget, &mut |frame| on_frame(frame, false))
+    }
     /// Submit an Ethernet frame `pkt` on transmit queue `queue`.
     fn tx_submit(&self, queue: usize, pkt: &[u8]) -> SysResult<()>;
     fn link_up(&self) -> bool;

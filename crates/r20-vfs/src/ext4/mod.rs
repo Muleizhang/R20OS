@@ -30,23 +30,27 @@ use r20_core::dev_iface::BlockDevice;
 use r20_core::errno::{Errno, SysResult};
 use r20_core::mm_iface::FrameRef;
 use r20_core::services::KernelServices;
-use r20_core::sync::{LockRank, PollEvents, SpinLock};
+use r20_core::sync::{LockRank, PollEvents, RwSpinLock};
 use r20_core::time::Timespec;
 use r20_core::vfs_iface::{
     Dirent, FileMode, FileOps, InodeId, InodeOps, KStat, KStatFs, OpenFlags, SeekFrom,
 };
 
-use crate::frame_buf::{alloc_page_frame, read_frame_bytes, write_frame_bytes, zero_frame_bytes};
+use crate::frame_buf::{
+    alloc_page_frame, alloc_page_frame_unzeroed, read_frame_bytes, write_frame_bytes,
+    zero_frame_bytes,
+};
 use crate::mount::{MountedFsOps, EXT4_SUPER_MAGIC};
 
 use self::cache::ClockCache;
 use self::checksum::bitmap_checksum;
 use self::dir::{
-    dir_add_entry, dir_init_empty, dir_is_empty, dir_lookup, dir_readdir, dir_remove_entry,
-    dir_update_entry, mode_to_ext4_ft, EXT4_FT_DIR, EXT4_FT_SYMLINK,
+    dir_add_entry, dir_init_empty, dir_is_empty, dir_lookup, dir_lookup_ro, dir_read_dents,
+    dir_read_dents_ro, dir_readdir, dir_remove_entry, dir_update_entry, mode_to_ext4_ft,
+    stamp_dir_tail_raw, EXT4_FT_DIR, EXT4_FT_SYMLINK,
 };
 use self::extent::{
-    insert_extent_block, insert_extent_run, lookup_block, lookup_extent_run,
+    insert_extent_block, insert_extent_run, lookup_block, lookup_extent_run, lookup_extent_run_ro,
     mark_extent_block_initialized, truncate_extents,
 };
 use self::inode::{Ext4DiskInode, EXT4_EXTENTS_FL};
@@ -65,10 +69,13 @@ const DIRTY_FLUSH_THRESHOLD_BLOCKS: usize = 2048;
 const MAX_IO_RUN_BLOCKS: usize = 256;
 /// Sequential cold-read readahead window (256 KiB = 64 x 4 KiB blocks).
 const COLD_READAHEAD_BLOCKS: u32 = 64;
-/// Max contiguous pages prefetched on an ext4 `mmap_frame` miss (64 KiB fault-around window).
-const MMAP_READAHEAD_PAGES: u32 = 16;
+/// Initial mmap miss readahead (128 KiB = 32 pages; avoids over-reading sparse `.so`/font loads).
+const MMAP_READAHEAD_INIT_PAGES: u32 = 32;
+/// Sequential mmap miss readahead (1 MiB = 256 pages once sequential access is detected).
+const MMAP_READAHEAD_SEQ_PAGES: u32 = 256;
 
-/// Mutable filesystem state protected by an internal [`SpinLock`].
+/// Mutable filesystem state protected by an internal [`RwSpinLock`] (concurrent shared reads for
+/// warm cache hits; exclusive writes for mutations and cache fills).
 pub struct Ext4Core {
     pub(crate) dev: Arc<dyn BlockDevice>,
     pub(crate) sb: Ext4Superblock,
@@ -81,6 +88,8 @@ pub struct Ext4Core {
     mmap_writable: BTreeSet<(u32, u64)>,
     inode_cache: BTreeMap<u32, Ext4DiskInode>,
     open_counts: BTreeMap<u32, usize>,
+    unlinked_open: BTreeSet<u32>,
+    dirty_dir_tails: BTreeMap<u64, (u32, u32)>,
     sb_dirty: bool,
     dirty_groups: Vec<bool>,
     dirty_bbm_csum: Vec<bool>,
@@ -90,6 +99,8 @@ pub struct Ext4Core {
     dirty_flush_threshold: usize,
     last_read_ino: u32,
     last_read_end_blk: u32,
+    last_mmap_ino: u32,
+    last_mmap_end_page: u64,
 }
 
 impl Ext4Core {
@@ -162,7 +173,7 @@ impl Ext4Core {
 
     /// Ensure metadata block `blk` is staged in `self.meta_dirty` and return a mutable slice
     /// directly inside the dirty map (zero 4 KiB clones when already dirty).
-    fn ensure_meta_dirty_mut(&mut self, blk: u64) -> SysResult<&mut Vec<u8>> {
+    pub(crate) fn ensure_meta_dirty_mut(&mut self, blk: u64) -> SysResult<&mut Vec<u8>> {
         if !self.meta_dirty.contains_key(&blk) {
             let loaded = self.read_block(blk)?;
             self.clean_cache_remove(blk);
@@ -170,6 +181,131 @@ impl Ext4Core {
             self.meta_dirty.insert(blk, loaded);
         }
         Ok(self.meta_dirty.get_mut(&blk).unwrap())
+    }
+
+    /// Record a modified linear directory block whose tail CRC32C should be stamped on flush.
+    #[inline]
+    pub(crate) fn mark_dir_tail_dirty(&mut self, phys: u64, dir_ino: u32, dir_gen: u32) {
+        if self.sb.has_metadata_csum() {
+            self.dirty_dir_tails.insert(phys, (dir_ino, dir_gen));
+        }
+    }
+
+    /// Read-only zero-clone cache peek for shared `RwSpinLock::read()` fast paths.
+    #[inline]
+    pub(crate) fn peek_block_slice(&self, blk: u64) -> Option<&[u8]> {
+        if blk >= self.sb.blocks_count {
+            return None;
+        }
+        if let Some(b) = self.meta_dirty.get(&blk) {
+            return Some(b.as_slice());
+        }
+        if let Some(b) = self.data_dirty.get(&blk) {
+            return Some(b.as_slice());
+        }
+        self.clean_cache.peek(blk).map(|arc| arc.as_slice())
+    }
+
+    /// Shared-read (`&self`) warm file read path: serves 100% cached reads concurrently across
+    /// all SMP CPUs with zero lock contention and zero allocations (`None` on any cache miss).
+    fn try_read_file_bytes_ro(
+        &self,
+        ino: u32,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Option<SysResult<usize>> {
+        let inode = self.inode_cache.get(&ino)?;
+        if inode.is_dir() {
+            return Some(Err(Errno::EISDIR));
+        }
+        if offset >= inode.size || dst.is_empty() {
+            return Some(Ok(0));
+        }
+        let bs = self.sb.block_size;
+        let bs_u64 = bs as u64;
+        let avail = (inode.size - offset).min(dst.len() as u64) as usize;
+        let mut done = 0usize;
+
+        while done < avail {
+            let cur = offset + done as u64;
+            let lb = (cur / bs_u64) as u32;
+            let blk_off = (cur % bs_u64) as usize;
+            let remain = avail - done;
+            let blocks_needed = ((remain + blk_off + bs - 1) / bs).min(MAX_IO_RUN_BLOCKS) as u32;
+            match lookup_extent_run_ro(self, inode, lb, blocks_needed)? {
+                Ok(Some((phys_start, run_len, false))) => {
+                    for idx in 0..(run_len as usize) {
+                        if done >= avail {
+                            break;
+                        }
+                        let phys = phys_start + idx as u64;
+                        let in_off = if idx == 0 { blk_off } else { 0 };
+                        let blk = self.peek_block_slice(phys)?;
+                        let chunk = (avail - done).min(bs - in_off);
+                        dst[done..done + chunk].copy_from_slice(&blk[in_off..in_off + chunk]);
+                        done += chunk;
+                    }
+                }
+                Ok(Some((_, run_len, true))) => {
+                    let zero_bytes = (avail - done).min((run_len as usize) * bs - blk_off);
+                    dst[done..done + zero_bytes].fill(0);
+                    done += zero_bytes;
+                }
+                Ok(None) => {
+                    let chunk = (avail - done).min(bs - blk_off);
+                    dst[done..done + chunk].fill(0);
+                    done += chunk;
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok(done))
+    }
+
+    /// Shared-read (`&self`) warm `stat` path from `inode_cache`.
+    #[inline]
+    fn try_stat_ro(&self, ino: u32, dev_id: u64) -> Option<KStat> {
+        let inode = self.inode_cache.get(&ino)?;
+        Some(KStat {
+            st_dev: dev_id,
+            st_ino: ino as u64,
+            st_mode: inode.mode as u32,
+            st_nlink: inode.links_count as u32,
+            st_uid: inode.uid,
+            st_gid: inode.gid,
+            st_rdev: 0,
+            st_size: inode.size as i64,
+            st_blksize: self.sb.block_size as i64,
+            st_blocks: inode.blocks_512 as i64,
+            st_atime: Timespec::new(inode.atime as i64, 0),
+            st_mtime: Timespec::new(inode.mtime as i64, 0),
+            st_ctime: Timespec::new(inode.ctime as i64, 0),
+        })
+    }
+
+    /// Shared-read (`&self`) warm read-only `mmap_frame` hit.
+    #[inline]
+    fn try_mmap_frame_ro(&self, ino: u32, page_offset: u64) -> Option<FrameRef> {
+        self.mmap_cache.peek((ino, page_offset)).cloned()
+    }
+
+    /// Shared-read (`&self`) batch fault-around lookup for read-only `mmap` mappings.
+    fn try_cached_mmap_frames_ro(
+        &self,
+        ino: u32,
+        start_page: u64,
+        out: &mut [Option<FrameRef>],
+    ) -> usize {
+        let mut count = 0usize;
+        for (i, slot) in out.iter_mut().enumerate() {
+            if let Some(frame) = self.mmap_cache.peek((ino, start_page + i as u64)) {
+                *slot = Some(frame.clone());
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
     }
 
     /// Write back a single writable cached mmap page if its contents differ from the file.
@@ -280,8 +416,15 @@ impl Ext4Core {
                 self.insert_mmap_frame(ino, page_offset, frame.clone(), writable);
                 return Ok(frame);
             }
+            let is_seq_mmap =
+                self.last_mmap_ino == ino && page_offset == self.last_mmap_end_page;
+            let ra_pages = if is_seq_mmap {
+                MMAP_READAHEAD_SEQ_PAGES
+            } else {
+                MMAP_READAHEAD_INIT_PAGES
+            };
             let pages_to_eof = (((inode.size - byte_off) + PAGE_SIZE as u64 - 1) / PAGE_SIZE as u64)
-                .min(MMAP_READAHEAD_PAGES as u64) as u32;
+                .min(ra_pages as u64) as u32;
             match lookup_extent_run(self, &inode, page_offset as u32, pages_to_eof)? {
                 None | Some((_, _, true)) => {
                     let frame = alloc_page_frame()?;
@@ -317,7 +460,11 @@ impl Ext4Core {
                             let pg_off = pg * PAGE_SIZE as u64;
                             let copy_len =
                                 (inode.size.saturating_sub(pg_off)).min(PAGE_SIZE as u64) as usize;
-                            let frame = alloc_page_frame()?;
+                            let frame = if copy_len == PAGE_SIZE {
+                                alloc_page_frame_unzeroed()?
+                            } else {
+                                alloc_page_frame()?
+                            };
                             if copy_len > 0 {
                                 write_frame_bytes(&frame, 0, &blk[..copy_len])?;
                             }
@@ -354,7 +501,11 @@ impl Ext4Core {
                                 let copy_len = (inode.size.saturating_sub(pg_off))
                                     .min(PAGE_SIZE as u64)
                                     as usize;
-                                let frame = alloc_page_frame()?;
+                                let frame = if copy_len == PAGE_SIZE {
+                                    alloc_page_frame_unzeroed()?
+                                } else {
+                                    alloc_page_frame()?
+                                };
                                 if copy_len > 0 {
                                     let slice_off = k * PAGE_SIZE;
                                     write_frame_bytes(
@@ -377,6 +528,8 @@ impl Ext4Core {
                         }
                     }
                     if let Some(frame) = target_frame {
+                        self.last_mmap_ino = ino;
+                        self.last_mmap_end_page = page_offset + run_len as u64;
                         return Ok(frame);
                     }
                 }
@@ -551,6 +704,7 @@ impl Ext4Core {
     pub fn write_data_block(&mut self, blk: u64, data: Vec<u8>) {
         self.clean_cache_remove(blk);
         self.meta_dirty.remove(&blk);
+        self.dirty_dir_tails.remove(&blk);
         self.data_dirty.insert(blk, data);
     }
 
@@ -609,9 +763,8 @@ impl Ext4Core {
         let blk_num = table_blk + (byte_off / self.sb.block_size) as u64;
         let in_blk_off = byte_off % self.sb.block_size;
         let raw_len = inode.serialize(&self.sb).len();
-        let raw_bytes = inode.raw[..raw_len].to_vec();
         let blk = self.ensure_meta_dirty_mut(blk_num)?;
-        blk[in_blk_off..in_blk_off + raw_len].copy_from_slice(&raw_bytes);
+        blk[in_blk_off..in_blk_off + raw_len].copy_from_slice(&inode.raw[..raw_len]);
         if self.inode_cache.len() >= MAX_INODE_CACHE_ENTRIES && !self.inode_cache.contains_key(&ino)
         {
             self.inode_cache.clear();
@@ -755,6 +908,7 @@ impl Ext4Core {
         self.dirty_groups[g] = true;
         self.dirty_bbm_csum[g] = true;
         self.sb_dirty = true;
+        self.dirty_dir_tails.remove(&blk);
         Ok(())
     }
 
@@ -1010,6 +1164,16 @@ impl Ext4Core {
             self.dirty_groups[g] = false;
         }
 
+        // Phase 2b: Stamp deferred linear directory block tail CRC32Cs once per dirty block.
+        if has_csum && !self.dirty_dir_tails.is_empty() {
+            let pending_tails = core::mem::take(&mut self.dirty_dir_tails);
+            for (phys, (dir_ino, dir_gen)) in pending_tails {
+                if let Some(blk) = self.meta_dirty.get_mut(&phys) {
+                    stamp_dir_tail_raw(csum_seed, dir_ino, dir_gen, blk);
+                }
+            }
+        }
+
         // Materialize dirty superblock (with updated CRC32C).
         if self.sb_dirty {
             let sb_bytes = self.sb.serialize();
@@ -1181,6 +1345,7 @@ impl Ext4Core {
         let bs = bs_usize as u64;
         let pref_group = (ino - 1) / self.sb.inodes_per_group;
         let orig_end_blk = (inode.size + bs - 1) / bs;
+        let mut inode_dirty = false;
         let mut done = 0usize;
 
         while done < src.len() {
@@ -1196,6 +1361,7 @@ impl Ext4Core {
                 if lookup_block(self, &inode, lb)?.is_none() {
                     let (phys_start, run_len) = self.alloc_blocks_run(pref_group, want_blocks)?;
                     insert_extent_run(self, &mut inode, lb, phys_start, run_len)?;
+                    inode_dirty = true;
                     for k in 0..(run_len as usize) {
                         let s = done + k * bs_usize;
                         self.write_data_block(
@@ -1210,47 +1376,56 @@ impl Ext4Core {
 
             let chunk = rem.min(bs_usize - blk_off);
 
-            let (phys, blk) = match lookup_block(self, &inode, lb)? {
+            match lookup_block(self, &inode, lb)? {
                 Some((p, false)) => {
-                    if blk_off == 0 && chunk == bs_usize {
-                        (p, src[done..done + bs_usize].to_vec())
+                    // Fast zero-alloc in-place overwrite when `p` is already in `data_dirty`.
+                    if let Some(existing) = self.data_dirty.get_mut(&p) {
+                        existing[blk_off..blk_off + chunk]
+                            .copy_from_slice(&src[done..done + chunk]);
+                    } else if blk_off == 0 && chunk == bs_usize {
+                        self.write_data_block(p, src[done..done + bs_usize].to_vec());
                     } else {
                         let mut b = self.read_block(p)?;
                         b[blk_off..blk_off + chunk].copy_from_slice(&src[done..done + chunk]);
-                        (p, b)
+                        self.write_data_block(p, b);
                     }
                 }
                 Some((p, true)) => {
                     mark_extent_block_initialized(self, &mut inode, lb)?;
-                    if blk_off == 0 && chunk == bs_usize {
-                        (p, src[done..done + bs_usize].to_vec())
+                    inode_dirty = true;
+                    let blk = if blk_off == 0 && chunk == bs_usize {
+                        src[done..done + bs_usize].to_vec()
                     } else {
                         let mut b = vec![0u8; bs_usize];
                         b[blk_off..blk_off + chunk].copy_from_slice(&src[done..done + chunk]);
-                        (p, b)
-                    }
+                        b
+                    };
+                    self.write_data_block(p, blk);
                 }
                 None => {
                     let p = self.alloc_block(pref_group)?;
                     insert_extent_block(self, &mut inode, lb, p)?;
-                    if blk_off == 0 && chunk == bs_usize {
-                        (p, src[done..done + bs_usize].to_vec())
+                    inode_dirty = true;
+                    let blk = if blk_off == 0 && chunk == bs_usize {
+                        src[done..done + bs_usize].to_vec()
                     } else {
                         let mut b = vec![0u8; bs_usize];
                         b[blk_off..blk_off + chunk].copy_from_slice(&src[done..done + chunk]);
-                        (p, b)
-                    }
+                        b
+                    };
+                    self.write_data_block(p, blk);
                 }
-            };
-
-            self.write_data_block(phys, blk);
+            }
             done += chunk;
         }
 
         if end > inode.size {
             inode.size = end;
+            inode_dirty = true;
         }
-        self.write_inode(&mut inode)?;
+        if inode_dirty {
+            self.write_inode(&mut inode)?;
+        }
 
         // Keep shared mmap page cache coherent with explicit `write()`/`pwrite()`.
         if update_mmap && !self.mmap_cache.is_empty() {
@@ -1308,9 +1483,13 @@ impl Ext4Core {
         // Defer inode/block destruction while any open `Ext4File` handle still references it.
         let open_cnt = self.open_counts.get(&inode.ino).copied().unwrap_or(0);
         if inode.links_count > 0 || open_cnt > 0 {
+            if inode.links_count == 0 && open_cnt > 0 {
+                self.unlinked_open.insert(inode.ino);
+            }
             self.write_inode(&mut inode)?;
             return Ok(());
         }
+        self.unlinked_open.remove(&inode.ino);
         self.invalidate_mmap_cache_for_inode(inode.ino);
         let is_dir = inode.is_dir();
         if inode.uses_extents() {
@@ -1331,7 +1510,7 @@ impl Ext4Core {
 /// Mounted pure-Rust ext4 filesystem instance.
 pub struct Ext4Fs {
     dev_id: u64,
-    core: SpinLock<Ext4Core>,
+    core: RwSpinLock<Ext4Core>,
 }
 
 impl Ext4Fs {
@@ -1362,11 +1541,12 @@ impl Ext4Fs {
             .map(|fa| fa.stats().total_4k)
             .unwrap_or(0);
         let (max_clean_blocks, max_mmap_pages, dirty_flush_threshold) = if total_frames >= 524_288 {
-            // >= 2 GiB RAM: 192 MiB block cache + 384 MiB mmap page cache + 64 MiB dirty writeback window
-            (49_152, 98_304, 16_384)
+            // >= 2 GiB RAM: 192 MiB block cache + 256 MiB mmap cache (65,536 * 56 B = 3.5 MiB < 4 MiB
+            // Buddy MAX_ORDER contiguous allocation ceiling) + 64 MiB dirty writeback window.
+            (49_152, 65_536, 16_384)
         } else if total_frames >= 262_144 {
-            // >= 1 GiB RAM: 96 MiB block cache + 256 MiB mmap page cache + 32 MiB dirty window
-            (24_576, 65_536, 8_192)
+            // >= 1 GiB RAM: 96 MiB block cache + 192 MiB mmap cache + 32 MiB dirty window.
+            (24_576, 49_152, 8_192)
         } else if total_frames >= 65_536 {
             // >= 256 MiB RAM: 32 MiB block cache + 32 MiB mmap page cache + 8 MiB dirty window
             (8_192, 8_192, DIRTY_FLUSH_THRESHOLD_BLOCKS)
@@ -1381,7 +1561,7 @@ impl Ext4Fs {
         let dev_id = NEXT_EXT4_DEV.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(Self {
             dev_id,
-            core: SpinLock::with_rank(
+            core: RwSpinLock::with_rank(
                 Ext4Core {
                     dev,
                     sb,
@@ -1394,6 +1574,8 @@ impl Ext4Fs {
                     mmap_writable: BTreeSet::new(),
                     inode_cache: BTreeMap::new(),
                     open_counts: BTreeMap::new(),
+                    unlinked_open: BTreeSet::new(),
+                    dirty_dir_tails: BTreeMap::new(),
                     sb_dirty: false,
                     dirty_groups: vec![false; ngroups],
                     dirty_bbm_csum: vec![false; ngroups],
@@ -1403,6 +1585,8 @@ impl Ext4Fs {
                     dirty_flush_threshold,
                     last_read_ino: 0,
                     last_read_end_blk: 0,
+                    last_mmap_ino: 0,
+                    last_mmap_end_page: 0,
                 },
                 LockRank::Inode,
             ),
@@ -1420,7 +1604,7 @@ impl Ext4Fs {
     /// Perform an ordered flush of all pending writable mmap pages, data blocks, and metadata
     /// writes to the underlying device.
     pub fn sync(&self) -> SysResult<()> {
-        let mut core = self.core.lock();
+        let mut core = self.core.write();
         core.flush_mmap_writable()?;
         core.flush_ordered()?;
         core.dev.flush()
@@ -1428,7 +1612,7 @@ impl Ext4Fs {
 
     /// Return real ext4 filesystem statistics (`statfs`).
     pub fn statfs_info(&self) -> KStatFs {
-        let core = self.core.lock();
+        let core = self.core.read();
         let bs = core.sb.block_size as u64;
         let total = core.sb.blocks_count;
         let free = core.sb.free_blocks_count;
@@ -1449,12 +1633,12 @@ impl Ext4Fs {
 
     /// Return a snapshot of the parsed superblock.
     pub fn superblock(&self) -> Ext4Superblock {
-        self.core.lock().sb.clone()
+        self.core.read().sb.clone()
     }
 
     /// Verify checksums on superblock, all group descriptors, and block/inode bitmaps.
     pub fn verify_metadata_checksums(&self) -> SysResult<()> {
-        let mut core = self.core.lock();
+        let mut core = self.core.write();
         core.flush_ordered()?;
         if !core.sb.has_metadata_csum() {
             return Ok(());
@@ -1508,7 +1692,7 @@ impl Ext4Fs {
 
 impl Drop for Ext4Fs {
     fn drop(&mut self) {
-        let mut core = self.core.lock();
+        let mut core = self.core.write();
         let _ = core.flush_mmap_writable();
         let _ = core.flush_ordered();
     }
@@ -1551,7 +1735,15 @@ impl InodeOps for Ext4Inode {
     }
 
     fn lookup(&self, name: &str) -> SysResult<Arc<dyn InodeOps>> {
-        let mut core = self.fs.core.lock();
+        {
+            let core = self.fs.core.read();
+            if let Some(dir_inode) = core.inode_cache.get(&self.ino) {
+                if let Some(res) = dir_lookup_ro(&core, dir_inode, name) {
+                    return res.map(|child_ino| self.make_child(child_ino));
+                }
+            }
+        }
+        let mut core = self.fs.core.write();
         let dir_inode = core.read_inode(self.ino)?;
         let child_ino = dir_lookup(&mut core, &dir_inode, name)?;
         Ok(self.make_child(child_ino))
@@ -1562,7 +1754,7 @@ impl InodeOps for Ext4Inode {
             return Err(Errno::EINVAL);
         }
         let (uid, gid) = current_uid_gid();
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let mut dir_inode = core.read_inode(self.ino)?;
         if !dir_inode.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -1607,7 +1799,7 @@ impl InodeOps for Ext4Inode {
             return Err(Errno::EINVAL);
         }
         let (uid, gid) = current_uid_gid();
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let mut dir_inode = core.read_inode(self.ino)?;
         if !dir_inode.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -1641,7 +1833,7 @@ impl InodeOps for Ext4Inode {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(Errno::EINVAL);
         }
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let mut dir_inode = core.read_inode(self.ino)?;
         if !dir_inode.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -1663,7 +1855,7 @@ impl InodeOps for Ext4Inode {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(Errno::EINVAL);
         }
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let mut dir_inode = core.read_inode(self.ino)?;
         if !dir_inode.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -1708,7 +1900,7 @@ impl InodeOps for Ext4Inode {
         }
         let new_dir_ino = new_stat.st_ino as u32;
 
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let mut old_dir_inode = core.read_inode(self.ino)?;
         if !old_dir_inode.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -1825,7 +2017,7 @@ impl InodeOps for Ext4Inode {
             return Err(Errno::EINVAL);
         }
         let (uid, gid) = current_uid_gid();
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let mut dir_inode = core.read_inode(self.ino)?;
         if !dir_inode.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -1863,7 +2055,20 @@ impl InodeOps for Ext4Inode {
     }
 
     fn readlink(&self) -> SysResult<String> {
-        let mut core = self.fs.core.lock();
+        {
+            let core = self.fs.core.read();
+            if let Some(inode) = core.inode_cache.get(&self.ino) {
+                if !inode.is_symlink() {
+                    return Err(Errno::EINVAL);
+                }
+                if inode.is_fast_symlink(core.sb.block_size) {
+                    let len = (inode.size as usize).min(60);
+                    let s = core::str::from_utf8(&inode.block[..len]).map_err(|_| Errno::EIO)?;
+                    return Ok(String::from(s));
+                }
+            }
+        }
+        let mut core = self.fs.core.write();
         let inode = core.read_inode(self.ino)?;
         if !inode.is_symlink() {
             return Err(Errno::EINVAL);
@@ -1891,7 +2096,7 @@ impl InodeOps for Ext4Inode {
             return Err(Errno::EPERM);
         }
         let target_ino = tstat.st_ino as u32;
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let mut dir_inode = core.read_inode(self.ino)?;
         if !dir_inode.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -1911,7 +2116,7 @@ impl InodeOps for Ext4Inode {
 
     fn open(&self, flags: OpenFlags) -> SysResult<Arc<dyn FileOps>> {
         {
-            let mut core = self.fs.core.lock();
+            let mut core = self.fs.core.write();
             let inode = core.read_inode(self.ino)?;
             if inode.is_dir() && flags.is_writable() {
                 return Err(Errno::EISDIR);
@@ -1931,7 +2136,11 @@ impl InodeOps for Ext4Inode {
     }
 
     fn stat(&self) -> SysResult<KStat> {
-        let mut core = self.fs.core.lock();
+        let cached = self.fs.core.read().try_stat_ro(self.ino, self.fs.dev_id);
+        if let Some(st) = cached {
+            return Ok(st);
+        }
+        let mut core = self.fs.core.write();
         let inode = core.read_inode(self.ino)?;
         let bs = core.sb.block_size as i64;
         Ok(KStat {
@@ -1952,7 +2161,7 @@ impl InodeOps for Ext4Inode {
     }
 
     fn chmod(&self, mode: FileMode) -> SysResult<()> {
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let mut inode = core.read_inode(self.ino)?;
         let ftype = (inode.mode as u32) & FileMode::S_IFMT;
         inode.mode = (ftype | mode.permissions()) as u16;
@@ -1962,7 +2171,7 @@ impl InodeOps for Ext4Inode {
     }
 
     fn chown(&self, uid: u32, gid: u32) -> SysResult<()> {
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let mut inode = core.read_inode(self.ino)?;
         if uid != u32::MAX {
             inode.uid = uid;
@@ -1976,7 +2185,7 @@ impl InodeOps for Ext4Inode {
     }
 
     fn utimens(&self, atime: Option<Timespec>, mtime: Option<Timespec>) -> SysResult<()> {
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let mut inode = core.read_inode(self.ino)?;
         if let Some(at) = atime {
             inode.atime = at.tv_sec.max(0) as u32;
@@ -1994,14 +2203,14 @@ impl InodeOps for Ext4Inode {
     }
 
     fn truncate(&self, len: u64) -> SysResult<()> {
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         core.truncate_inode(self.ino, len)?;
         core.maybe_flush_dirty()?;
         Ok(())
     }
 
     fn readdir(&self) -> SysResult<Vec<Dirent>> {
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let dir_inode = core.read_inode(self.ino)?;
         dir_readdir(&mut core, &dir_inode)
     }
@@ -2010,14 +2219,18 @@ impl InodeOps for Ext4Inode {
         let offset = page_index
             .checked_mul(PAGE_SIZE as u64)
             .ok_or(Errno::EINVAL)?;
-        self.fs.core.lock().read_file_bytes(self.ino, offset, buf)
+        let cached = self.fs.core.read().try_read_file_bytes_ro(self.ino, offset, buf);
+        if let Some(res) = cached {
+            return res;
+        }
+        self.fs.core.write().read_file_bytes(self.ino, offset, buf)
     }
 
     fn write_page(&self, page_index: u64, buf: &[u8]) -> SysResult<usize> {
         let offset = page_index
             .checked_mul(PAGE_SIZE as u64)
             .ok_or(Errno::EINVAL)?;
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let n = core.write_file_bytes(self.ino, offset, buf)?;
         core.maybe_flush_dirty()?;
         Ok(n)
@@ -2034,7 +2247,7 @@ pub struct Ext4File {
 
 impl Drop for Ext4File {
     fn drop(&mut self) {
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let remaining = match core.open_counts.get_mut(&self.ino) {
             Some(c) => {
                 *c = c.saturating_sub(1);
@@ -2046,7 +2259,7 @@ impl Drop for Ext4File {
             }
             None => 0,
         };
-        if remaining == 0 {
+        if remaining == 0 && core.unlinked_open.remove(&self.ino) {
             if let Ok(inode) = core.read_inode(self.ino) {
                 if inode.links_count == 0 && inode.mode != 0 {
                     let _ = core.destroy_inode_if_unlinked(inode);
@@ -2064,7 +2277,11 @@ impl FileOps for Ext4File {
             return Err(Errno::EBADF);
         }
         let off = self.offset.load(Ordering::Acquire);
-        let n = self.fs.core.lock().read_file_bytes(self.ino, off, buf)?;
+        let cached = self.fs.core.read().try_read_file_bytes_ro(self.ino, off, buf);
+        let n = match cached {
+            Some(res) => res?,
+            None => self.fs.core.write().read_file_bytes(self.ino, off, buf)?,
+        };
         self.offset.store(off + n as u64, Ordering::Release);
         Ok(n)
     }
@@ -2074,7 +2291,7 @@ impl FileOps for Ext4File {
         if !flags.is_writable() {
             return Err(Errno::EBADF);
         }
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let off = if flags.is_append() {
             core.read_inode(self.ino)?.size
         } else {
@@ -2095,7 +2312,11 @@ impl FileOps for Ext4File {
         if !flags.is_readable() {
             return Err(Errno::EBADF);
         }
-        self.fs.core.lock().read_file_bytes(self.ino, offset, buf)
+        let cached = self.fs.core.read().try_read_file_bytes_ro(self.ino, offset, buf);
+        if let Some(res) = cached {
+            return res;
+        }
+        self.fs.core.write().read_file_bytes(self.ino, offset, buf)
     }
 
     fn pwrite(&self, offset: u64, buf: &[u8]) -> SysResult<usize> {
@@ -2103,7 +2324,7 @@ impl FileOps for Ext4File {
         if !flags.is_writable() {
             return Err(Errno::EBADF);
         }
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let n = core.write_file_bytes(self.ino, offset, buf)?;
         if flags.contains(OpenFlags::O_DSYNC) || flags.contains(OpenFlags::O_SYNC) {
             core.flush_ordered()?;
@@ -2123,23 +2344,44 @@ impl FileOps for Ext4File {
 
     fn mmap_frame(&self, page_offset: u64) -> SysResult<FrameRef> {
         let writable = OpenFlags(self.flags.load(Ordering::Relaxed)).is_writable();
+        if !writable {
+            let cached = self.fs.core.read().try_mmap_frame_ro(self.ino, page_offset);
+            if let Some(frame) = cached {
+                r20_core::perf::inc(&r20_core::perf::PERF.ext4_mmap_hits);
+                return Ok(frame);
+            }
+        }
         self.fs
             .core
-            .lock()
+            .write()
             .get_or_load_mmap_frame(self.ino, page_offset, writable)
     }
 
     fn try_cached_mmap_frames(&self, start_page: u64, out: &mut [Option<FrameRef>]) -> usize {
         let writable = OpenFlags(self.flags.load(Ordering::Relaxed)).is_writable();
+        if !writable {
+            return self
+                .fs
+                .core
+                .read()
+                .try_cached_mmap_frames_ro(self.ino, start_page, out);
+        }
         self.fs
             .core
-            .lock()
+            .write()
             .try_cached_mmap_frames(self.ino, start_page, writable, out)
     }
 
     fn seek(&self, pos: SeekFrom) -> SysResult<u64> {
         let cur = self.offset.load(Ordering::Acquire) as i64;
-        let size = self.fs.core.lock().read_inode(self.ino)?.size as i64;
+        let size = {
+            let ro = self.fs.core.read();
+            ro.inode_cache.get(&self.ino).map(|i| i.size as i64)
+        };
+        let size = match size {
+            Some(s) => s,
+            None => self.fs.core.write().read_inode(self.ino)?.size as i64,
+        };
         let next = match pos {
             SeekFrom::Start(v) => v as i64,
             SeekFrom::Current(delta) => cur.checked_add(delta).ok_or(Errno::EOVERFLOW)?,
@@ -2161,7 +2403,7 @@ impl FileOps for Ext4File {
     }
 
     fn sync(&self) -> SysResult<()> {
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         core.flush_mmap_writable_for_inode(self.ino)?;
         core.flush_ordered()
     }
@@ -2171,15 +2413,29 @@ impl FileOps for Ext4File {
         if !flags.is_writable() {
             return Err(Errno::EINVAL);
         }
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         core.truncate_inode(self.ino, len)?;
         core.maybe_flush_dirty()
     }
 
     fn readdir(&self) -> SysResult<Vec<Dirent>> {
-        let mut core = self.fs.core.lock();
+        let mut core = self.fs.core.write();
         let inode = core.read_inode(self.ino)?;
         dir_readdir(&mut core, &inode)
+    }
+
+    fn read_dents(&self, offset: &mut u64, out: &mut [u8]) -> SysResult<usize> {
+        {
+            let core = self.fs.core.read();
+            if let Some(inode) = core.inode_cache.get(&self.ino) {
+                if let Some(res) = dir_read_dents_ro(&core, inode, offset, out) {
+                    return res;
+                }
+            }
+        }
+        let mut core = self.fs.core.write();
+        let inode = core.read_inode(self.ino)?;
+        dir_read_dents(&mut core, &inode, offset, out)
     }
 
     fn flags(&self) -> OpenFlags {

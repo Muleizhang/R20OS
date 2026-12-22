@@ -151,7 +151,7 @@ pub fn sys_execve(
     let (base, path) = if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
         let entry = proc.fd_table.lock().get(dirfd).ok_or(Errno::EBADF)?;
         let p = entry.path.ok_or(Errno::ENOENT)?;
-        (alloc::string::String::from("/"), p)
+        (alloc::string::String::from("/"), alloc::string::String::from(&*p))
     } else {
         let b = proc.resolve_at_base(dirfd, &raw_path)?;
         (b, raw_path)

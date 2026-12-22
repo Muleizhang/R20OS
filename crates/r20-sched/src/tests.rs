@@ -676,9 +676,10 @@ fn test_fork_vfork_clone_clone3_execve_exit_wait4_and_sigchld() {
     let init_aspace = MockAddressSpace::new(0x1000_0000);
     {
         let init_task = sched.procs().get_task(TaskId::new(1)).unwrap();
-        let mut res = init_task.resources.lock();
-        res.addr_space = Some(Arc::clone(&init_aspace) as Arc<dyn AddressSpaceOps>);
-        let mut fds = res.files.lock();
+        init_task.resources.lock().addr_space =
+            Some(Arc::clone(&init_aspace) as Arc<dyn AddressSpaceOps>);
+        let files = init_task.files();
+        let mut fds = files.lock();
         fds.insert(3, Arc::new(DummyFile), false);
         fds.insert(4, Arc::new(DummyFile), true); // O_CLOEXEC
     }

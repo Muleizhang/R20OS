@@ -204,14 +204,35 @@ impl EthHeader {
     }
 }
 
+/// Encode an Ethernet II frame with `payload` (zero-padded to 60 bytes minimum) into `out`,
+/// returning total frame length on success or `None` if `out` is too small.
+#[inline]
+pub fn encode_frame_into(
+    dst: MacAddr,
+    src: MacAddr,
+    ethertype: u16,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let raw_len = ETH_HEADER_LEN + payload.len();
+    let total_len = raw_len.max(ETH_MIN_FRAME_LEN);
+    if out.len() < total_len {
+        return None;
+    }
+    EthHeader::new(dst, src, ethertype).encode(&mut out[..ETH_HEADER_LEN])?;
+    out[ETH_HEADER_LEN..raw_len].copy_from_slice(payload);
+    if total_len > raw_len {
+        out[raw_len..total_len].fill(0);
+    }
+    Some(total_len)
+}
+
 /// Build a complete Ethernet II frame with the given payload (padded to 60 bytes minimum).
 pub fn build_frame(dst: MacAddr, src: MacAddr, ethertype: u16, payload: &[u8]) -> Vec<u8> {
-    let hdr = EthHeader::new(dst, src, ethertype);
     let raw_len = ETH_HEADER_LEN + payload.len();
     let total_len = raw_len.max(ETH_MIN_FRAME_LEN);
     let mut frame = vec![0u8; total_len];
-    hdr.encode(&mut frame[..ETH_HEADER_LEN]);
-    frame[ETH_HEADER_LEN..ETH_HEADER_LEN + payload.len()].copy_from_slice(payload);
+    let _ = encode_frame_into(dst, src, ethertype, payload, &mut frame);
     frame
 }
 

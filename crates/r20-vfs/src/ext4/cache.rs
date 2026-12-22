@@ -227,6 +227,16 @@ impl<K: ClockKey, V> ClockCache<K, V> {
 
         let next_len = self.slots.len() + 1;
         self.ensure_index_capacity(next_len);
+        // Never let `Vec` doubling overshoot `max_cap` (prevents >4 MiB contiguous Buddy allocs).
+        if self.slots.len() == self.slots.capacity() {
+            let target_cap = (self.slots.capacity().saturating_mul(2))
+                .max(64)
+                .min(self.max_cap);
+            let extra = target_cap.saturating_sub(self.slots.len());
+            if extra > 0 {
+                self.slots.reserve_exact(extra);
+            }
+        }
         let slot_idx = self.slots.len();
         self.slots.push(ClockSlot {
             key,

@@ -32,7 +32,7 @@ use crate::signal::{
     SignalDeliveryOutcome, ThreadSignalState, CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED,
     CLD_STOPPED, STOP_SIGNALS,
 };
-use crate::task::{CpuOwnership, FdTable, SchedEntity, Task, TASK_COMM_LEN};
+use crate::task::{CpuOwnership, SchedEntity, Task, TASK_COMM_LEN};
 use crate::timer::{TimerAction, TimerId, TimerWheel, DEFAULT_TICK_NS, TIMER_ABSTIME};
 
 /// `wait4` / `waitpid` / `waitid` option bitflags.
@@ -686,7 +686,6 @@ impl Scheduler {
             SigHandlers::new(),
             LockRank::Process,
         ));
-        let files = Arc::new(IrqSpinLock::with_rank(FdTable::new(), LockRank::Process));
 
         let init_task = Arc::new(Task::new(
             init_id,
@@ -698,7 +697,7 @@ impl Scheduler {
             TrapRegs::default(),
             None,
             sighand,
-            files,
+            None,
             ThreadSignalState::new(),
         ));
         {
@@ -995,7 +994,6 @@ impl Scheduler {
             SigHandlers::new(),
             LockRank::Process,
         ));
-        let files = Arc::new(IrqSpinLock::with_rank(FdTable::new(), LockRank::Process));
 
         let task = Arc::new(Task::new(
             task_id,
@@ -1007,7 +1005,7 @@ impl Scheduler {
             trap_regs,
             addr_space,
             sighand,
-            files,
+            None,
             ThreadSignalState::new(),
         ));
 
@@ -1991,7 +1989,7 @@ impl Scheduler {
             (
                 res.addr_space.clone(),
                 Arc::clone(&res.sighand),
-                Arc::clone(&res.files),
+                res.files.clone(),
             )
         };
 
@@ -2008,11 +2006,13 @@ impl Scheduler {
             let copy = parent_sighand.lock().clone();
             Arc::new(IrqSpinLock::with_rank(copy, LockRank::Process))
         };
-        let child_files = if flags.contains(CloneFlags::FILES) {
-            parent_files
-        } else {
-            let copy = parent_files.lock().clone();
-            Arc::new(IrqSpinLock::with_rank(copy, LockRank::Process))
+        let child_files = match parent_files {
+            None => None,
+            Some(pf) if flags.contains(CloneFlags::FILES) => Some(pf),
+            Some(pf) => {
+                let copy = pf.lock().clone();
+                Some(Arc::new(IrqSpinLock::with_rank(copy, LockRank::Process)))
+            }
         };
 
         // Snapshot parent task scheduling/signal attributes (LockRank::Sched) with zero heap allocs for comm.
@@ -2270,12 +2270,14 @@ impl Scheduler {
                 res.sighand.lock().reset_for_exec();
             }
 
-            if Arc::strong_count(&res.files) > 1 {
-                let mut cloned = res.files.lock().clone();
-                cloned.close_cloexec();
-                res.files = Arc::new(IrqSpinLock::with_rank(cloned, LockRank::Process));
-            } else {
-                res.files.lock().close_cloexec();
+            if let Some(ref files) = res.files {
+                if Arc::strong_count(files) > 1 {
+                    let mut cloned = files.lock().clone();
+                    cloned.close_cloexec();
+                    res.files = Some(Arc::new(IrqSpinLock::with_rank(cloned, LockRank::Process)));
+                } else {
+                    files.lock().close_cloexec();
+                }
             }
             prev_as
         };
@@ -2370,11 +2372,20 @@ impl Scheduler {
     /// Terminate a single thread (`exit(2)`). If it is the last live thread in its process,
     /// finalizes the process zombie state, reparents children to PID 1, completes `vfork`,
     /// delivers `SIGCHLD` to parent, and wakes parent's `wait4` queue.
+    /// Return `true` if `tid` has either been removed from the process table or reached
+    /// `TaskState::Zombie` (so its kernel stack may be reclaimed once `on_cpu == false`).
+    #[inline]
+    pub fn is_task_reapable(&self, tid: TaskId) -> bool {
+        self.procs
+            .get_task(tid)
+            .map_or(true, |t| t.state() == TaskState::Zombie)
+    }
+
     pub fn do_exit_task(&self, task_id: TaskId, status: WaitStatus) {
         let Some((task, proc_arc)) = self.procs.get_task_and_process(task_id) else {
             return;
         };
-        self.do_exit_task_resolved(task, proc_arc, status);
+        self.do_exit_task_resolved(task, proc_arc, status, true);
     }
 
     fn do_exit_task_resolved(
@@ -2382,11 +2393,12 @@ impl Scheduler {
         task: Arc<Task>,
         proc_arc: Arc<IrqSpinLock<Process>>,
         status: WaitStatus,
+        reap_non_leader: bool,
     ) {
         let task_id = task.id;
         self.force_zombie_thread(&task);
 
-        let (is_last, pid, ppid, child_uid, exit_sig, orphans, vfork_done) = {
+        let (is_last, did_reap_thread, pid, ppid, child_uid, exit_sig, orphans, vfork_done) = {
             let mut p = proc_arc.lock();
             p.threads.retain(|&id| id != task_id);
             let last = p.threads.is_empty();
@@ -2396,13 +2408,30 @@ impl Scheduler {
                 p.exit_status = Some(status);
                 let orphans = core::mem::take(&mut p.children);
                 let vf = p.vfork_done.take();
-                (true, p.pid, p.ppid, p.uid, p.exit_signal, orphans, vf)
+                (true, false, p.pid, p.ppid, p.uid, p.exit_signal, orphans, vf)
             } else {
-                (false, p.pid, p.ppid, p.uid, 0, Vec::new(), None)
+                let reap_now = !last && reap_non_leader && task.tid != p.pid;
+                if reap_now {
+                    // Single non-leader thread exiting (`sys_exit` / `pthread_exit`): detach
+                    // immediately from `all_threads` so its `Task` & 64 KiB kernel stack are
+                    // reclaimed rather than leaking until the entire process exits.
+                    p.all_threads.retain(|&id| id != task_id);
+                }
+                (false, reap_now, p.pid, p.ppid, p.uid, 0, Vec::new(), None)
             }
         };
 
         if !is_last {
+            if did_reap_thread {
+                let leftover_sigs = {
+                    let mut ti = task.inner.lock();
+                    let c = ti.signals.pending.bits().count_ones();
+                    ti.signals.pending = SignalSet::EMPTY;
+                    c
+                };
+                self.sub_thread_sig_hint(task.tid, leftover_sigs);
+                self.procs.remove_task_entry(task_id);
+            }
             return;
         }
 
@@ -2526,9 +2555,11 @@ impl Scheduler {
         };
 
         for sib in siblings {
-            self.do_exit_task(sib, status);
+            if let Some((sib_task, sib_proc)) = self.procs.get_task_and_process(sib) {
+                self.do_exit_task_resolved(sib_task, sib_proc, status, false);
+            }
         }
-        self.do_exit_task_resolved(task, proc_arc, status);
+        self.do_exit_task_resolved(task, proc_arc, status, false);
     }
 
     /// Non-blocking single pass of `wait4` / `waitpid`.
@@ -3905,6 +3936,13 @@ impl SchedOps for Scheduler {
 
     fn wake_task(&self, task_id: TaskId) -> bool {
         self.wake_task_internal(task_id)
+    }
+
+    fn wake_task_sync(&self, task_id: TaskId) -> bool {
+        let Some(task) = self.procs.get_task(task_id) else {
+            return false;
+        };
+        self.wake_task_arc(&task, true)
     }
 
     fn exit_current(&self, code: i32) -> ! {

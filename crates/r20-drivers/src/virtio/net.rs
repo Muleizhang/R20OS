@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
 use r20_core::addr::{PhysAddr, PAGE_SIZE};
 use r20_core::dev_iface::NetDevice;
@@ -160,7 +160,10 @@ struct NetRxQueue {
 
 impl NetRxQueue {
     fn new(transport: &dyn VirtioTransport, queue_idx: u16) -> SysResult<(Self, RxUsedWatch)> {
-        let vq = VirtQueue::new(transport, queue_idx, DEFAULT_RING_SIZE)?;
+        let mut vq = VirtQueue::new(transport, queue_idx, DEFAULT_RING_SIZE)?;
+        // RX queues are drained by pure polled NAPI without IRQ handlers: suppress
+        // device interrupts once to avoid spurious PCI IRQ injections and MMIO acks.
+        vq.disable_interrupts();
         let qsize = vq.size() as usize;
         let num_slots = qsize.min(DEFAULT_RING_SIZE as usize);
         let pool = PacketSlotPool::alloc(num_slots)?;
@@ -225,7 +228,7 @@ impl NetRxQueue {
         let staged = &mut self.staged;
         let repost = &mut self.repost_scratch;
 
-        let res = self.vq.poll_used_napi(transport, budget, |head, total_len| {
+        let res = self.vq.poll_used_polled(budget, |head, total_len| {
             let slot = head_to_slot[head as usize] as usize;
             let total = (total_len as usize).min(SLOT_STRIDE);
             if total > NET_HDR_SIZE {
@@ -279,6 +282,18 @@ impl NetRxQueue {
     where
         F: FnMut(&[u8]),
     {
+        self.poll_polled_ex(transport, budget, |frame, _| on_frame(frame))
+    }
+
+    fn poll_polled_ex<F>(
+        &mut self,
+        transport: &dyn VirtioTransport,
+        budget: usize,
+        mut on_frame: F,
+    ) -> NapiPollResult
+    where
+        F: FnMut(&[u8], bool),
+    {
         if budget == 0 {
             return NapiPollResult {
                 processed: 0,
@@ -291,7 +306,7 @@ impl NetRxQueue {
             let Some(frame) = self.staged.pop_front() else {
                 break;
             };
-            on_frame(&frame);
+            on_frame(&frame, false);
             processed += 1;
         }
 
@@ -307,18 +322,23 @@ impl NetRxQueue {
         let pool = &self.pool;
         let head_to_slot = &self.head_to_slot;
         let repost = &mut self.repost_scratch;
-        let res = self.vq.poll_used_napi(transport, remaining, |head, total_len| {
+        let res = self.vq.poll_used_polled(remaining, |head, total_len| {
             let slot = head_to_slot[head as usize] as usize;
             let total = (total_len as usize).min(SLOT_STRIDE);
             if total > NET_HDR_SIZE {
                 let payload_len = total - NET_HDR_SIZE;
                 r20_core::perf::inc(&r20_core::perf::PERF.net_rx_pkts);
                 r20_core::perf::add(&r20_core::perf::PERF.net_rx_bytes, payload_len as u64);
-                // SAFETY: slot is owned by driver until reposted after this callback.
-                let payload = unsafe {
-                    core::slice::from_raw_parts(pool.slot_ptr(slot).add(NET_HDR_SIZE), payload_len)
-                };
-                on_frame(payload);
+                // SAFETY: slot is owned by driver until reposted after this callback; byte 0
+                // is `VirtioNetHdr::flags`.
+                let base = pool.slot_ptr(slot);
+                let hdr_flags = unsafe { core::ptr::read(base) };
+                let csum_valid = (hdr_flags
+                    & (VIRTIO_NET_HDR_F_DATA_VALID | VIRTIO_NET_HDR_F_NEEDS_CSUM))
+                    != 0;
+                let payload =
+                    unsafe { core::slice::from_raw_parts(base.add(NET_HDR_SIZE), payload_len) };
+                on_frame(payload, csum_valid);
             }
             repost.push(slot);
         });
@@ -351,7 +371,9 @@ struct NetTxQueue {
 
 impl NetTxQueue {
     fn new(transport: &dyn VirtioTransport, queue_idx: u16) -> SysResult<Self> {
-        let vq = VirtQueue::new(transport, queue_idx, DEFAULT_RING_SIZE)?;
+        let mut vq = VirtQueue::new(transport, queue_idx, DEFAULT_RING_SIZE)?;
+        // TX completions are reclaimed lazily in `submit()` without IRQ overhead.
+        vq.disable_interrupts();
         let qsize = vq.size() as usize;
         let num_slots = qsize.min(DEFAULT_RING_SIZE as usize);
         let pool = PacketSlotPool::alloc(num_slots)?;
@@ -506,6 +528,7 @@ pub struct VirtioNet {
     tx_queues: MultiQueueSet<NetTxQueue>,
     ctrl_queue: Option<IrqSpinLock<NetCtrlQueue>>,
     mq_enabled: bool,
+    link_up_cached: AtomicBool,
 }
 
 impl VirtioNet {
@@ -628,6 +651,12 @@ impl VirtioNet {
             transport.notify_queue((pair * 2) as u16);
         }
 
+        let link_up_initial = if (features & VIRTIO_NET_F_STATUS) != 0 {
+            (transport.read_config_u16(CFG_STATUS) & VIRTIO_NET_S_LINK_UP) != 0
+        } else {
+            true
+        };
+
         Ok(Self {
             name: name.into(),
             transport,
@@ -639,6 +668,7 @@ impl VirtioNet {
             tx_queues: MultiQueueSet::new(tx_vec),
             ctrl_queue,
             mq_enabled,
+            link_up_cached: AtomicBool::new(link_up_initial),
         })
     }
 
@@ -764,17 +794,27 @@ impl NetDevice for VirtioNet {
             .processed
     }
 
+    fn rx_poll_batch_ex(
+        &self,
+        queue: usize,
+        budget: usize,
+        on_frame: &mut dyn FnMut(&[u8], bool),
+    ) -> usize {
+        let n = self.rx_queues.len();
+        let idx = queue % n;
+        let mut rx = self.rx_queues.lock_queue(idx);
+        rx.poll_polled_ex(self.transport.as_ref(), budget, on_frame)
+            .processed
+    }
+
     fn tx_submit(&self, queue: usize, pkt: &[u8]) -> SysResult<()> {
         let mut tx = self.tx_queues.lock_queue(queue);
         tx.submit(self.transport.as_ref(), VirtioNetHdr::default(), pkt)
     }
 
+    #[inline]
     fn link_up(&self) -> bool {
-        if (self.features & VIRTIO_NET_F_STATUS) != 0 {
-            (self.transport.read_config_u16(CFG_STATUS) & VIRTIO_NET_S_LINK_UP) != 0
-        } else {
-            true
-        }
+        self.link_up_cached.load(Ordering::Relaxed)
     }
 
     fn name(&self) -> &str {

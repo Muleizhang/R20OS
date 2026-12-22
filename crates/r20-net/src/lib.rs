@@ -191,47 +191,63 @@ impl NetWaitQueue {
             }
 
             if let Some(sched) = KernelServices::sched() {
-                let elapsed_ns = match (kernel_start_ns, kernel_monotonic_ns()) {
-                    (Some(start), Some(now)) => now.saturating_sub(start).max(kernel_slept_ns),
-                    _ => kernel_slept_ns,
-                };
-                if let Some(limit_ns) = timeout_ns {
-                    if elapsed_ns >= limit_ns {
-                        return Err(Errno::EAGAIN);
+                if poll_nics {
+                    let elapsed_ns = match (kernel_start_ns, kernel_monotonic_ns()) {
+                        (Some(start), Some(now)) => now.saturating_sub(start).max(kernel_slept_ns),
+                        _ => kernel_slept_ns,
+                    };
+                    if let Some(limit_ns) = timeout_ns {
+                        if elapsed_ns >= limit_ns {
+                            return Err(Errno::EAGAIN);
+                        }
                     }
-                    if poll_nics && elapsed_ns < 250_000 && fast_polls < 128 {
-                        fast_polls += 1;
-                        if (fast_polls & 7) == 0 {
+                    // Adaptive NAPI micro-poll window (~600 us) covers QEMU SLIRP DNS (~90 us)
+                    // and active HTTP burst turnaround (~150-400 us) without sleeping, then
+                    // backs off smoothly (100 us -> 250 us -> 1 ms) for truly idle sockets.
+                    if elapsed_ns < 600_000 {
+                        fast_polls = fast_polls.wrapping_add(1);
+                        if (fast_polls & 63) == 0 {
                             sched.yield_now();
                         } else {
                             core::hint::spin_loop();
                         }
                         continue;
                     }
-                    let step = if idle_sleeps < 4 { 250_000 } else { 1_000_000 };
+                    let step = if idle_sleeps < 4 {
+                        100_000
+                    } else if idle_sleeps < 8 {
+                        250_000
+                    } else {
+                        1_000_000
+                    };
                     idle_sleeps = idle_sleeps.saturating_add(1);
-                    let slice = (limit_ns - elapsed_ns).min(step);
+                    let slice = match timeout_ns {
+                        Some(limit_ns) => (limit_ns - elapsed_ns).min(step),
+                        None => step,
+                    };
                     sched.sleep_ns(slice)?;
                     kernel_slept_ns = kernel_slept_ns.saturating_add(slice);
                     continue;
                 }
 
-                if poll_nics {
-                    // Adaptive NAPI-style busy-poll window (~250 us) before progressively
-                    // backing off to timed sleeps (250 us -> 1 ms): eliminates 1 ms stalls on
-                    // active SLIRP downloads & DNS queries without burning CPU on idle sockets.
-                    if elapsed_ns < 250_000 && fast_polls < 128 {
-                        fast_polls += 1;
-                        if (fast_polls & 7) == 0 {
-                            sched.yield_now();
-                        } else {
-                            core::hint::spin_loop();
-                        }
-                    } else {
-                        let step = if idle_sleeps < 4 { 250_000 } else { 1_000_000 };
-                        idle_sleeps = idle_sleeps.saturating_add(1);
-                        sched.sleep_ns(step)?;
-                        kernel_slept_ns = kernel_slept_ns.saturating_add(step);
+                // Loopback / Unix / Netlink wait: always park directly on `self.inner` so
+                // peer `wake_all()` wakes us immediately via `WF_SYNC` even when `SO_RCVTIMEO`
+                // (`timeout_ns.is_some()`) is configured!
+                if let Some(limit_ns) = timeout_ns {
+                    let elapsed_ns = match (kernel_start_ns, kernel_monotonic_ns()) {
+                        (Some(start), Some(now)) => now.saturating_sub(start),
+                        _ => kernel_slept_ns,
+                    };
+                    if elapsed_ns >= limit_ns {
+                        return Err(Errno::EAGAIN);
+                    }
+                    let rem = limit_ns - elapsed_ns;
+                    let ready = self.inner.wait_once_timeout(rem, &mut cond)?;
+                    if ready {
+                        return Ok(());
+                    }
+                    if kernel_start_ns.is_none() {
+                        kernel_slept_ns = kernel_slept_ns.saturating_add(rem);
                     }
                     continue;
                 }

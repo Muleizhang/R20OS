@@ -570,14 +570,22 @@ unsafe impl Send for KernelStack {}
 unsafe impl Sync for KernelStack {}
 
 impl KernelStack {
-    fn alloc() -> Self {
+    fn alloc_tracked() -> (Self, bool) {
         if let Some(raw) = KSTACK_CACHE.lock().pop() {
-            return Self {
-                base: raw as *mut u8,
-                size: KERNEL_STACK_SIZE,
-            };
+            return (
+                Self {
+                    base: raw as *mut u8,
+                    size: KERNEL_STACK_SIZE,
+                },
+                false,
+            );
         }
-        Self::alloc_size(KERNEL_STACK_SIZE)
+        (Self::alloc_size(KERNEL_STACK_SIZE), true)
+    }
+
+    #[cfg(test)]
+    fn alloc() -> Self {
+        Self::alloc_tracked().0
     }
 
     fn alloc_size(size: usize) -> Self {
@@ -637,24 +645,35 @@ const _: () = assert!(
 );
 
 impl TaskExecState {
-    fn new_with_stack(entry: usize, frame: Option<ArchTrapFrame>, vdso_base: u64) -> Arc<Self> {
-        let stack = KernelStack::alloc();
+    fn new_with_stack_tracked(
+        entry: usize,
+        frame: Option<ArchTrapFrame>,
+        vdso_base: u64,
+    ) -> (Arc<Self>, bool) {
+        let (stack, cache_miss) = KernelStack::alloc_tracked();
         let top = stack.top();
         let ctx = if entry != 0 {
             arch_glue::new_kernel_ctx(entry, top as usize)
         } else {
             ArchKernelCtx::default()
         };
-        Arc::new(Self {
-            _kstack: Some(stack),
-            kstack_top: top,
-            ctx: UnsafeCell::new(ctx),
-            initial_frame: UnsafeCell::new(frame),
-            on_cpu: AtomicBool::new(false),
-            active_trap_frame: AtomicUsize::new(0),
-            in_user_return: AtomicBool::new(false),
-            vdso_base: AtomicU64::new(vdso_base),
-        })
+        (
+            Arc::new(Self {
+                _kstack: Some(stack),
+                kstack_top: top,
+                ctx: UnsafeCell::new(ctx),
+                initial_frame: UnsafeCell::new(frame),
+                on_cpu: AtomicBool::new(false),
+                active_trap_frame: AtomicUsize::new(0),
+                in_user_return: AtomicBool::new(false),
+                vdso_base: AtomicU64::new(vdso_base),
+            }),
+            cache_miss,
+        )
+    }
+
+    fn new_with_stack(entry: usize, frame: Option<ArchTrapFrame>, vdso_base: u64) -> Arc<Self> {
+        Self::new_with_stack_tracked(entry, frame, vdso_base).0
     }
 
     fn new_bounce() -> Arc<Self> {
@@ -1039,20 +1058,23 @@ fn on_task_cloned(parent_id: TaskId, child_id: TaskId, child_regs: &TrapRegs) {
         child_frame.set_ip(child_regs.ip);
     }
 
-    let state = TaskExecState::new_with_stack(
+    let (state, stack_cache_miss) = TaskExecState::new_with_stack_tracked(
         child_fork_trampoline as *const () as usize,
         Some(child_frame),
         parent_vdso,
     );
 
-    // Opportunistically reap kernel stacks of already-reaped tasks back into `KSTACK_CACHE`
-    // (strictly outside lock nesting: snapshot candidate TIDs under Driver(130), drop lock,
-    // probe Scheduler(80/90), remove dead `Arc`s under Driver(130), then drop `Arc`s AFTER
-    // releasing `TASK_EXEC_TABLE` so `KernelStack::drop` -> `KSTACK_CACHE.lock()` never nests).
+    // Opportunistically reap kernel stacks of already-reaped tasks back into `KSTACK_CACHE`,
+    // paced to every 16th clone (or immediately on a `KSTACK_CACHE` miss) so steady-state
+    // `fork`/`pthread_create` loops skip scanning `TASK_EXEC_TABLE` & probing `sched` every call.
+    static CLONE_REAP_TICK: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+    let do_reap_sweep =
+        stack_cache_miss || (CLONE_REAP_TICK.fetch_add(1, Ordering::Relaxed) & 15) == 0;
     let maybe_reap: Option<Vec<TaskId>> = {
         let mut table = TASK_EXEC_TABLE.lock();
         table.insert(child_id, state);
-        if table.len() > 4 {
+        if do_reap_sweep && table.len() > 8 {
             Some(
                 table
                     .iter()
@@ -1073,7 +1095,7 @@ fn on_task_cloned(parent_id: TaskId, child_id: TaskId, child_regs: &TrapRegs) {
     if let (Some(cands), Some(sched)) = (maybe_reap, r20_sched::scheduler()) {
         let mut dead = Vec::new();
         for tid in cands {
-            if sched.get_task_scheduler(tid).is_err() {
+            if sched.is_task_reapable(tid) {
                 dead.push(tid);
             }
         }

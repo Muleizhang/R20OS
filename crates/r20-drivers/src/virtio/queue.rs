@@ -461,6 +461,35 @@ impl VirtQueue {
         }
     }
 
+    /// Pure polled-mode bounded drain for queues whose interrupts stay suppressed
+    /// (`disable_interrupts()` called at setup): skips PCI MMIO `ack_interrupt()` VMEXITs
+    /// and never re-enables spurious interrupts.
+    pub fn poll_used_polled<F>(&mut self, budget: usize, mut handler: F) -> NapiPollResult
+    where
+        F: FnMut(u16, u32),
+    {
+        if budget == 0 || !self.has_used() {
+            return NapiPollResult {
+                processed: 0,
+                more_pending: self.has_used(),
+            };
+        }
+        let mut processed = 0usize;
+        while processed < budget {
+            match self.pop_used() {
+                Some((head, len)) => {
+                    handler(head, len);
+                    processed += 1;
+                }
+                None => break,
+            }
+        }
+        NapiPollResult {
+            processed,
+            more_pending: self.has_used(),
+        }
+    }
+
     /// Busy-wait until `expected_head` completes in the Used ring (bounded spin guard).
     /// Returns the `len` field written by the device for `expected_head`.
     pub fn wait_for_used(

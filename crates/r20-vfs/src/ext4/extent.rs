@@ -164,6 +164,78 @@ pub fn lookup_extent_run(
     }
 }
 
+/// Shared-read (`&Ext4Core`) extent run lookup using only already-cached blocks (`None` on miss).
+pub fn lookup_extent_run_ro(
+    core: &Ext4Core,
+    inode: &Ext4DiskInode,
+    logical_block: u32,
+    max_blocks: u32,
+) -> Option<SysResult<Option<(u64, u32, bool)>>> {
+    if !inode.uses_extents() {
+        return None;
+    }
+    lookup_extent_run_node_ro(core, inode, &inode.block, logical_block, max_blocks.max(1))
+}
+
+fn lookup_extent_run_node_ro(
+    core: &Ext4Core,
+    inode: &Ext4DiskInode,
+    node_buf: &[u8],
+    logical_block: u32,
+    max_blocks: u32,
+) -> Option<SysResult<Option<(u64, u32, bool)>>> {
+    let hdr = match ExtentHeader::parse(node_buf) {
+        Ok(h) => h,
+        Err(e) => return Some(Err(e)),
+    };
+    let count = hdr.entries as usize;
+    if 12 + count * 12 > node_buf.len() {
+        return Some(Err(Errno::EIO));
+    }
+    if hdr.depth == 0 {
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let leaf = ExtentLeaf::parse(&node_buf[12 + mid * 12..]);
+            let end = leaf.ee_block.saturating_add(leaf.actual_len());
+            if logical_block < leaf.ee_block {
+                hi = mid;
+            } else if logical_block >= end {
+                lo = mid + 1;
+            } else {
+                let offset = (logical_block - leaf.ee_block) as u64;
+                let avail = (end - logical_block).min(max_blocks);
+                return Some(Ok(Some((leaf.ee_start + offset, avail, leaf.is_unwritten()))));
+            }
+        }
+        return Some(Ok(None));
+    }
+    if count == 0 {
+        return Some(Ok(None));
+    }
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let idx = ExtentIdx::parse(&node_buf[12 + mid * 12..]);
+        if idx.ei_block <= logical_block {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return Some(Ok(None));
+    }
+    let chosen = ExtentIdx::parse(&node_buf[12 + (lo - 1) * 12..]);
+    let child_buf = core.peek_block_slice(chosen.ei_leaf)?;
+    if let Err(e) = verify_extent_tail(core, inode, child_buf) {
+        return Some(Err(e));
+    }
+    lookup_extent_run_node_ro(core, inode, child_buf, logical_block, max_blocks)
+}
+
 fn lookup_extent_run_node(
     core: &mut Ext4Core,
     inode: &Ext4DiskInode,

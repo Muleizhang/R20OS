@@ -365,6 +365,100 @@ impl TmpfsInode {
         }
     }
 
+    fn read_dents_inner(&self, offset: &mut u64, out: &mut [u8]) -> SysResult<usize> {
+        let entries = match &self.kind {
+            TmpfsKind::Dir(d) => d,
+            _ => return Err(Errno::ENOTDIR),
+        };
+        let parent_ino = self
+            .parent
+            .read()
+            .upgrade()
+            .map(|p| p.ino)
+            .unwrap_or(self.ino);
+        let map = entries.read();
+        let mut idx = *offset as usize;
+        let mut written = 0usize;
+
+        let write_ent = |out: &mut [u8],
+                         pos: &mut usize,
+                         ino: u64,
+                         next_idx: usize,
+                         d_type: u8,
+                         name: &[u8]|
+         -> bool {
+            let raw_len = 19usize.saturating_add(name.len()).saturating_add(1);
+            let reclen = (raw_len + 7) & !7;
+            if reclen > u16::MAX as usize || *pos + reclen > out.len() {
+                return false;
+            }
+            let p = *pos;
+            out[p..p + 8].copy_from_slice(&ino.to_le_bytes());
+            out[p + 8..p + 16].copy_from_slice(&(next_idx as i64).to_le_bytes());
+            out[p + 16..p + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            out[p + 18] = d_type;
+            out[p + 19..p + 19 + name.len()].copy_from_slice(name);
+            out[p + 19 + name.len()..p + reclen].fill(0);
+            *pos = p + reclen;
+            true
+        };
+
+        if idx == 0 {
+            if !write_ent(out, &mut written, self.ino, 1, DT_DIR, b".") {
+                return Err(Errno::EINVAL);
+            }
+            idx = 1;
+        }
+        if idx == 1 {
+            if !write_ent(out, &mut written, parent_ino, 2, DT_DIR, b"..") {
+                *offset = idx as u64;
+                return if written == 0 { Err(Errno::EINVAL) } else { Ok(written) };
+            }
+            idx = 2;
+        }
+        let skip_n = idx.saturating_sub(2);
+        for (name, child) in map.iter().skip(skip_n) {
+            let d_type = child.meta.read().mode.to_d_type();
+            if !write_ent(
+                out,
+                &mut written,
+                child.ino,
+                idx + 1,
+                d_type,
+                name.as_bytes(),
+            ) {
+                if written == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                break;
+            }
+            idx += 1;
+        }
+        *offset = idx as u64;
+        Ok(written)
+    }
+
+    fn try_cached_mmap_frames_inner(
+        &self,
+        start_page: u64,
+        out: &mut [Option<FrameRef>],
+    ) -> usize {
+        let TmpfsKind::File(ref f) = self.kind else {
+            return 0;
+        };
+        let guard = f.read();
+        let mut count = 0usize;
+        for (i, slot) in out.iter_mut().enumerate() {
+            if let Some(frame) = guard.pages.get(&(start_page + i as u64)) {
+                *slot = Some(frame.clone());
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
+    }
+
     fn mmap_frame_inner(&self, page_offset: u64) -> SysResult<FrameRef> {
         match &self.kind {
             TmpfsKind::File(f) => f.write().get_or_alloc_page(page_offset),
@@ -1022,6 +1116,10 @@ impl FileOps for TmpfsFile {
         self.inode.mmap_frame_inner(page_offset)
     }
 
+    fn try_cached_mmap_frames(&self, start_page: u64, out: &mut [Option<FrameRef>]) -> usize {
+        self.inode.try_cached_mmap_frames_inner(start_page, out)
+    }
+
     fn seek(&self, pos: SeekFrom) -> SysResult<u64> {
         let cur = self.offset.load(Ordering::Acquire) as i64;
         let size = self.inode.file_size() as i64;
@@ -1051,6 +1149,10 @@ impl FileOps for TmpfsFile {
 
     fn readdir(&self) -> SysResult<Vec<Dirent>> {
         self.inode.readdir()
+    }
+
+    fn read_dents(&self, offset: &mut u64, out: &mut [u8]) -> SysResult<usize> {
+        self.inode.read_dents_inner(offset, out)
     }
 
     fn flags(&self) -> OpenFlags {

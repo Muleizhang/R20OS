@@ -392,7 +392,9 @@ impl SchedEntity {
 pub struct TaskResources {
     pub addr_space: Option<Arc<dyn AddressSpaceOps>>,
     pub sighand: Arc<IrqSpinLock<SigHandlers>>,
-    pub files: Arc<IrqSpinLock<FdTable>>,
+    /// Lazily allocated fallback FD table (production syscalls use `r20-abi`'s `ProcessContext`
+    /// via `KernelServices::fd_*`, so leaving this `None` saves an `Arc`+lock+clone per fork/clone).
+    pub files: Option<Arc<IrqSpinLock<FdTable>>>,
 }
 
 /// Mutable scheduling, execution context, and per-thread signal state of a [`Task`].
@@ -470,7 +472,7 @@ impl Task {
         trap_regs: TrapRegs,
         addr_space: Option<Arc<dyn AddressSpaceOps>>,
         sighand: Arc<IrqSpinLock<SigHandlers>>,
-        files: Arc<IrqSpinLock<FdTable>>,
+        files: Option<Arc<IrqSpinLock<FdTable>>>,
         signals: ThreadSignalState,
     ) -> Self {
         let mut inner = TaskInner {
@@ -539,7 +541,13 @@ impl Task {
     }
 
     pub fn files(&self) -> Arc<IrqSpinLock<FdTable>> {
-        Arc::clone(&self.resources.lock().files)
+        let mut res = self.resources.lock();
+        if let Some(ref f) = res.files {
+            return Arc::clone(f);
+        }
+        let created = Arc::new(IrqSpinLock::with_rank(FdTable::new(), LockRank::Process));
+        res.files = Some(Arc::clone(&created));
+        created
     }
 
     pub fn trap_regs(&self) -> TrapRegs {

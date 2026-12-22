@@ -130,7 +130,7 @@ def build_launch_command(args: argparse.Namespace) -> tuple[list[str], str, list
     notes: list[str] = []
     is_desktop = args.mode in ("desktop", "desktop-smoke")
 
-    memory = args.memory if args.memory is not None else ("3G" if is_desktop else "512M")
+    memory = args.memory if args.memory is not None else ("8G" if (is_desktop or args.mode == "gui") else "512M")
 
     kernel = qemu_smoke.find_kernel(arch, args.kernel_dir, args.kernel)
     if kernel is None:
@@ -373,7 +373,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--memory",
         default=None,
-        help="Guest RAM size (default: 3G for desktop/desktop-smoke, 512M otherwise).",
+        help="Guest RAM size (default: 8G for desktop/desktop-smoke/gui, 512M otherwise).",
     )
     ap.add_argument(
         "--res",

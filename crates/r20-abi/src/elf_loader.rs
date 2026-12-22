@@ -11,17 +11,18 @@ use r20_core::addr::{
     align_down_u64, checked_align_up_u64, PageFlags, PhysAddr, VirtAddr, PAGE_SIZE,
 };
 use r20_core::elf::{
-    Elf64Auxv, Elf64File, Elf64Phdr, AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN,
-    AT_FLAGS, AT_GID, AT_HWCAP, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PLATFORM,
-    AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID, EM_AARCH64, EM_LOONGARCH, EM_RISCV, EM_X86_64,
-    ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_PHDR,
+    Elf64Auxv, Elf64File, Elf64Header, Elf64Phdr, AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID,
+    AT_EXECFN, AT_FLAGS, AT_GID, AT_HWCAP, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM,
+    AT_PLATFORM, AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID, ELFCLASS64, ELFDATA2LSB, ELFMAG,
+    EM_AARCH64, EM_LOONGARCH, EM_RISCV, EM_X86_64, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_INTERP,
+    PT_LOAD, PT_PHDR, PT_TLS,
 };
 use r20_core::errno::{Errno, SysResult};
 use r20_core::hal::{ArchKind, PageFaultInfo};
 use r20_core::mm_iface::{AddressSpaceOps, MmapFlags, MmapProt};
 use r20_core::services::KernelServices;
 use r20_core::sync::{LockRank, SpinLock};
-use r20_core::vfs_iface::{FileMode, OpenFlags};
+use r20_core::vfs_iface::{FileMode, FileOps, OpenFlags};
 
 use crate::process::normalize_path;
 use crate::syscall::sys::fill_random_bytes;
@@ -151,6 +152,30 @@ impl AspaceWriter {
             .map(|(pa, _)| pa)
             .ok_or(Errno::EFAULT)
     }
+
+    /// Zero `[va .. va + len)` directly in HHDM physical frames (triggers single COW fault on
+    /// writable `MAP_PRIVATE` file tail pages without allocating a zeroing buffer).
+    fn zero_bytes(&self, va: u64, len: usize) -> SysResult<()> {
+        let mut off = 0usize;
+        while off < len {
+            let cur_va = va.checked_add(off as u64).ok_or(Errno::EFAULT)?;
+            let page_va = VirtAddr::new(align_down_u64(cur_va, PAGE_SIZE as u64));
+            let page_off = (cur_va as usize) & (PAGE_SIZE - 1);
+            let chunk = (PAGE_SIZE - page_off).min(len - off);
+            let page_pa = self.ensure_mapped_phys(page_va)?;
+            let dst = page_pa
+                .offset(page_off as u64)
+                .to_virt(self.hhdm_offset)
+                .as_mut_ptr::<u8>();
+            // SAFETY: `page_pa` is a writable private physical frame owned by `self.aspace`;
+            // `chunk <= PAGE_SIZE - page_off`.
+            unsafe {
+                core::ptr::write_bytes(dst, 0, chunk);
+            }
+            off += chunk;
+        }
+        Ok(())
+    }
 }
 
 impl UserImageWriter for AspaceWriter {
@@ -239,10 +264,21 @@ impl UserImageWriter for AspaceWriter {
     }
 }
 
-/// Read an entire file from `VfsOps` into a `Vec<u8>`.
-fn read_vfs_file(base: &str, path: &str) -> SysResult<Vec<u8>> {
-    let vfs = KernelServices::vfs().ok_or(Errno::ENOENT)?;
-    let file = vfs.open(base, path, OpenFlags::O_RDONLY, FileMode::reg(0))?;
+/// Read up to `buf.len()` bytes from `file` starting at `offset` (handling short `pread`s).
+fn read_file_at(file: &dyn FileOps, offset: u64, buf: &mut [u8]) -> SysResult<usize> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = file.pread(offset + done as u64, &mut buf[done..])?;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    Ok(done)
+}
+
+/// Read an entire already-opened file into a `Vec<u8>` (fallback for non-mmap/overlapping ELFs).
+fn read_open_file(file: &dyn FileOps) -> SysResult<Vec<u8>> {
     let st = file.stat()?;
     let size = st.st_size.max(0) as usize;
     if size > MAX_ELF_FILE_BYTES {
@@ -250,8 +286,9 @@ fn read_vfs_file(base: &str, path: &str) -> SysResult<Vec<u8>> {
     }
     let mut data = Vec::with_capacity(size.min(65536));
     let mut chunk = vec![0u8; 16384];
+    let mut off = 0u64;
     loop {
-        let n = file.read(&mut chunk)?;
+        let n = file.pread(off, &mut chunk)?;
         if n == 0 {
             break;
         }
@@ -259,8 +296,326 @@ fn read_vfs_file(base: &str, path: &str) -> SysResult<Vec<u8>> {
             return Err(Errno::ENOMEM);
         }
         data.extend_from_slice(&chunk[..n]);
+        off += n as u64;
     }
     Ok(data)
+}
+
+/// Lightweight parsed ELF64 header + program headers read without slurping the full binary.
+struct ParsedElfMeta {
+    header: Elf64Header,
+    phdrs: Vec<Elf64Phdr>,
+    interp: Option<String>,
+    file_size: u64,
+}
+
+#[inline]
+fn le_u16_at(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn le_u32_at(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn le_u64_at(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+fn parse_phdr_slice(b: &[u8], off: usize) -> Elf64Phdr {
+    Elf64Phdr {
+        p_type: le_u32_at(b, off),
+        p_flags: le_u32_at(b, off + 4),
+        p_offset: le_u64_at(b, off + 8),
+        p_vaddr: le_u64_at(b, off + 16),
+        p_paddr: le_u64_at(b, off + 24),
+        p_filesz: le_u64_at(b, off + 32),
+        p_memsz: le_u64_at(b, off + 40),
+        p_align: le_u64_at(b, off + 48),
+    }
+}
+
+/// Parse only the ELF64 header, program header table, and optional `PT_INTERP` path from an open
+/// file using its pre-read `head` prefix (usually fits completely inside the first 4 KiB page!).
+fn parse_elf_meta_from_file(
+    file: &dyn FileOps,
+    head: &[u8],
+    arch: ArchKind,
+) -> SysResult<ParsedElfMeta> {
+    if head.len() < 64
+        || head[0..4] != ELFMAG
+        || head[4] != ELFCLASS64
+        || head[5] != ELFDATA2LSB
+    {
+        return Err(Errno::ENOEXEC);
+    }
+    let mut e_ident = [0u8; 16];
+    e_ident.copy_from_slice(&head[0..16]);
+    let header = Elf64Header {
+        e_ident,
+        e_type: le_u16_at(head, 16),
+        e_machine: le_u16_at(head, 18),
+        e_version: le_u32_at(head, 20),
+        e_entry: le_u64_at(head, 24),
+        e_phoff: le_u64_at(head, 32),
+        e_shoff: le_u64_at(head, 40),
+        e_flags: le_u32_at(head, 48),
+        e_ehsize: le_u16_at(head, 52),
+        e_phentsize: le_u16_at(head, 54),
+        e_phnum: le_u16_at(head, 56),
+        e_shentsize: le_u16_at(head, 58),
+        e_shnum: le_u16_at(head, 60),
+        e_shstrndx: le_u16_at(head, 62),
+    };
+    if (header.e_type != ET_EXEC && header.e_type != ET_DYN)
+        || header.e_machine != expected_e_machine(arch)
+    {
+        return Err(Errno::ENOEXEC);
+    }
+    let file_size = file.stat()?.st_size.max(0) as u64;
+    if file_size > MAX_ELF_FILE_BYTES as u64 {
+        return Err(Errno::ENOMEM);
+    }
+
+    let phnum = header.e_phnum as usize;
+    let phent = header.e_phentsize as usize;
+    let mut phdrs = Vec::with_capacity(phnum);
+    if phnum > 0 {
+        if phent < 56 || phnum > 1024 {
+            return Err(Errno::ENOEXEC);
+        }
+        let ph_bytes = phnum.checked_mul(phent).ok_or(Errno::ENOEXEC)?;
+        let ph_end = header
+            .e_phoff
+            .checked_add(ph_bytes as u64)
+            .ok_or(Errno::ENOEXEC)?;
+        if ph_end > file_size {
+            return Err(Errno::ENOEXEC);
+        }
+        if ph_end <= head.len() as u64 {
+            let base = header.e_phoff as usize;
+            for i in 0..phnum {
+                phdrs.push(parse_phdr_slice(head, base + i * phent));
+            }
+        } else {
+            let mut ph_buf = vec![0u8; ph_bytes];
+            let got = read_file_at(file, header.e_phoff, &mut ph_buf)?;
+            if got < ph_bytes {
+                return Err(Errno::ENOEXEC);
+            }
+            for i in 0..phnum {
+                phdrs.push(parse_phdr_slice(&ph_buf, i * phent));
+            }
+        }
+    }
+
+    let mut interp = None;
+    if let Some(iph) = phdrs.iter().find(|p| p.p_type == PT_INTERP) {
+        let len = iph.p_filesz as usize;
+        let iend = iph
+            .p_offset
+            .checked_add(iph.p_filesz)
+            .ok_or(Errno::ENOEXEC)?;
+        if len == 0 || len > 512 || iend > file_size {
+            return Err(Errno::ENOEXEC);
+        }
+        let mut stack_interp = [0u8; 512];
+        let raw = if iend <= head.len() as u64 {
+            &head[iph.p_offset as usize..iend as usize]
+        } else {
+            let got = read_file_at(file, iph.p_offset, &mut stack_interp[..len])?;
+            if got < len {
+                return Err(Errno::ENOEXEC);
+            }
+            &stack_interp[..len]
+        };
+        let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let s = core::str::from_utf8(&raw[..nul]).map_err(|_| Errno::ENOEXEC)?;
+        if !s.is_empty() {
+            interp = Some(s.to_string());
+        }
+    }
+
+    Ok(ParsedElfMeta {
+        header,
+        phdrs,
+        interp,
+        file_size,
+    })
+}
+
+/// Zero-copy demand-paged ELF64 segment mapper backed directly by the open VFS page cache
+/// (`MAP_PRIVATE | MAP_FIXED`), identical in spirit to Linux `load_elf_binary`.
+///
+/// Returns `Ok(Some(info))` on success, `Ok(None)` if the file or segment layout requires the
+/// eager buffer fallback (e.g. non-`mmap_frame` files, misaligned `p_vaddr`/`p_offset`, or
+/// adjacent `PT_LOAD` segments overlapping on the same 4 KiB page).
+fn try_mmap_elf_from_file(
+    file: &Arc<dyn FileOps>,
+    meta: &ParsedElfMeta,
+    load_bias: u64,
+    layout: &UserLayout,
+    writer: &mut AspaceWriter,
+) -> SysResult<Option<MappedElfInfo>> {
+    // Probe whether this file exposes page-cache frames (Ext4/Tmpfs/memfd -> Ok; mock -> ENODEV).
+    if file.mmap_frame(0).is_err() {
+        return Ok(None);
+    }
+
+    let mut loads: Vec<(Elf64Phdr, u64, u64)> = Vec::new();
+    let mut max_vaddr = 0u64;
+    let mut phdr_va = 0u64;
+    if let Some(pt_phdr) = meta.phdrs.iter().find(|p| p.p_type == PT_PHDR) {
+        phdr_va = load_bias
+            .checked_add(pt_phdr.p_vaddr)
+            .ok_or(Errno::ENOEXEC)?;
+    }
+    let phoff = meta.header.e_phoff;
+
+    for ph in meta.phdrs.iter().filter(|p| p.p_type == PT_LOAD) {
+        if ph.p_memsz == 0 {
+            continue;
+        }
+        if ph.p_filesz > ph.p_memsz {
+            return Err(Errno::ENOEXEC);
+        }
+        let file_end_off = ph
+            .p_offset
+            .checked_add(ph.p_filesz)
+            .ok_or(Errno::ENOEXEC)?;
+        if file_end_off > meta.file_size {
+            return Err(Errno::ENOEXEC);
+        }
+        if ph.p_filesz > 0 && (ph.p_vaddr & (PAGE_SIZE as u64 - 1)) != (ph.p_offset & (PAGE_SIZE as u64 - 1)) {
+            return Ok(None);
+        }
+        // Partial BSS tail zeroing needs writable COW mapping on the tail page.
+        if ph.p_memsz > ph.p_filesz && (ph.p_flags & PF_W) == 0 {
+            return Ok(None);
+        }
+        let seg_start = load_bias.checked_add(ph.p_vaddr).ok_or(Errno::ENOEXEC)?;
+        let seg_end = seg_start.checked_add(ph.p_memsz).ok_or(Errno::ENOEXEC)?;
+        let page_start = align_down_u64(seg_start, PAGE_SIZE as u64);
+        let page_end =
+            checked_align_up_u64(seg_end, PAGE_SIZE as u64).ok_or(Errno::ENOEXEC)?;
+        if page_end > layout.addr_limit {
+            return Err(Errno::ENOMEM);
+        }
+        // Reject if any two `PT_LOAD` segments share a 4 KiB virtual page (fall back cleanly).
+        for &(_, prev_start, prev_end) in &loads {
+            if page_start < prev_end && prev_start < page_end {
+                return Ok(None);
+            }
+        }
+        if page_end > max_vaddr {
+            max_vaddr = page_end;
+        }
+        if phdr_va == 0 && phoff >= ph.p_offset && phoff < file_end_off {
+            phdr_va = seg_start + (phoff - ph.p_offset);
+        }
+        loads.push((*ph, page_start, page_end));
+    }
+
+    if loads.is_empty() {
+        return Err(Errno::ENOEXEC);
+    }
+
+    for (ph, page_start, mem_end_page) in loads {
+        let prot = phdr_prot(ph.p_flags);
+        if ph.p_filesz == 0 {
+            let _ = writer.aspace.mmap(
+                VirtAddr::new(page_start),
+                (mem_end_page - page_start) as usize,
+                prot,
+                MmapFlags::PRIVATE | MmapFlags::ANONYMOUS | MmapFlags::FIXED,
+                None,
+                0,
+            )?;
+            continue;
+        }
+        let seg_start = load_bias + ph.p_vaddr;
+        let file_end = seg_start + ph.p_filesz;
+        let file_end_page =
+            checked_align_up_u64(file_end, PAGE_SIZE as u64).ok_or(Errno::ENOEXEC)?;
+        let file_off_aligned = align_down_u64(ph.p_offset, PAGE_SIZE as u64);
+
+        // Zero-copy shared page-cache mapping (automatic COW on write, fault-around on read/exec).
+        let _ = writer.aspace.mmap(
+            VirtAddr::new(page_start),
+            (file_end_page - page_start) as usize,
+            prot,
+            MmapFlags::PRIVATE | MmapFlags::FIXED,
+            Some(Arc::clone(file)),
+            file_off_aligned,
+        )?;
+
+        if ph.p_memsz > ph.p_filesz {
+            // Pad-zero partial BSS tail inside the final file-backed page (triggers COW on 1 page).
+            if file_end < file_end_page {
+                writer.zero_bytes(file_end, (file_end_page - file_end) as usize)?;
+            }
+            // Map pure BSS pages above `file_end_page` as lazy zero-fill anonymous pages.
+            if mem_end_page > file_end_page {
+                let _ = writer.aspace.mmap(
+                    VirtAddr::new(file_end_page),
+                    (mem_end_page - file_end_page) as usize,
+                    prot,
+                    MmapFlags::PRIVATE | MmapFlags::ANONYMOUS | MmapFlags::FIXED,
+                    None,
+                    0,
+                )?;
+            }
+        }
+    }
+
+    let tls = meta
+        .phdrs
+        .iter()
+        .find(|p| p.p_type == PT_TLS)
+        .map(|t| TlsTemplate {
+            vaddr: load_bias.wrapping_add(t.p_vaddr),
+            filesz: t.p_filesz,
+            memsz: t.p_memsz,
+            align: t.p_align.max(1),
+        });
+    let entry = load_bias
+        .checked_add(meta.header.e_entry)
+        .ok_or(Errno::ENOEXEC)?;
+
+    Ok(Some(MappedElfInfo {
+        entry,
+        phdr_va,
+        max_vaddr,
+        tls,
+    }))
+}
+
+/// Map an already-opened ELF file into `writer`, preferring zero-copy file-backed `mmap` and
+/// falling back to eager buffer loading only when required.
+fn map_open_elf_file(
+    file: &Arc<dyn FileOps>,
+    meta: &ParsedElfMeta,
+    load_bias: u64,
+    layout: &UserLayout,
+    writer: &mut AspaceWriter,
+) -> SysResult<MappedElfInfo> {
+    if let Some(info) = try_mmap_elf_from_file(file, meta, load_bias, layout, writer)? {
+        return Ok(info);
+    }
+    let image = read_open_file(file.as_ref())?;
+    let elf = Elf64File::parse(&image)?;
+    map_elf_segments(&elf, load_bias, layout, writer)
 }
 
 /// Parse a `#!interpreter [optional-arg]` shebang line from a script header.
@@ -480,9 +835,39 @@ where
         (main_info.entry, 0)
     };
 
+    finish_loaded_elf(
+        arch,
+        exec_path,
+        hdr,
+        main_info,
+        entry_va,
+        interp_base,
+        argv,
+        envp,
+        &layout,
+        writer,
+    )
+}
+
+/// Shared epilogue for both `load_elf_image` and zero-copy `exec_from_vfs`: maps vDSO, sets `brk`,
+/// maps the lazy 8 MiB user stack, and writes `argv`/`envp`/`AT_*` auxiliary vector with zero
+/// per-string heap allocations.
+#[allow(clippy::too_many_arguments)]
+fn finish_loaded_elf(
+    arch: ArchKind,
+    exec_path: &str,
+    hdr: &Elf64Header,
+    main_info: MappedElfInfo,
+    entry_va: u64,
+    interp_base: u64,
+    argv: &[String],
+    envp: &[String],
+    layout: &UserLayout,
+    writer: &mut dyn UserImageWriter,
+) -> SysResult<LoadedElf> {
     // Optional vDSO mapping (`AT_SYSINFO_EHDR`).
     let vdso_base = if let Some(vdso_bytes) = vdso_image() {
-        writer.map_vdso(vdso_bytes, &layout).unwrap_or(0)
+        writer.map_vdso(vdso_bytes, layout).unwrap_or(0)
     } else {
         0
     };
@@ -497,53 +882,44 @@ where
     let stack_bottom = stack_top - layout.stack_size as u64;
     writer.map_stack_pages(stack_bottom, layout.stack_size, MmapProt::READ | MmapProt::WRITE)?;
 
-    // Build initial user stack from top downward.
+    // Build initial user stack from top downward without per-string heap allocations.
     let mut cursor = stack_top;
-
-    // Helper: push raw bytes downward onto stack, returning their user VA.
-    let mut push_bytes = |w: &mut dyn UserImageWriter, bytes: &[u8]| -> SysResult<u64> {
+    let mut push_cstr = |w: &mut dyn UserImageWriter, s: &str| -> SysResult<u64> {
+        let bytes = s.as_bytes();
+        let total = bytes.len() + 1;
         cursor = cursor
-            .checked_sub(bytes.len() as u64)
+            .checked_sub(total as u64)
             .ok_or(Errno::E2BIG)?;
         if cursor < stack_bottom {
             return Err(Errno::E2BIG);
         }
         w.write_bytes(cursor, bytes)?;
+        w.write_bytes(cursor + bytes.len() as u64, &[0u8])?;
         Ok(cursor)
     };
 
     // 1. Exec filename (`AT_EXECFN`) & platform string (`AT_PLATFORM`).
-    let mut execfn_buf = exec_path.as_bytes().to_vec();
-    execfn_buf.push(0);
-    let execfn_va = push_bytes(writer, &execfn_buf)?;
-
-    let mut platform_buf = arch.as_str().as_bytes().to_vec();
-    platform_buf.push(0);
-    let platform_va = push_bytes(writer, &platform_buf)?;
+    let execfn_va = push_cstr(writer, exec_path)?;
+    let platform_va = push_cstr(writer, arch.as_str())?;
 
     // 2. Environment strings (`envp`).
     let mut env_ptrs = Vec::with_capacity(envp.len());
     for e in envp {
-        let mut b = e.as_bytes().to_vec();
-        b.push(0);
-        env_ptrs.push(push_bytes(writer, &b)?);
+        env_ptrs.push(push_cstr(writer, e)?);
     }
 
     // 3. Argument strings (`argv`).
-    let eff_argv: Vec<String> = if argv.is_empty() {
-        vec![exec_path.to_string()]
+    let mut arg_ptrs = Vec::with_capacity(argv.len().max(1));
+    if argv.is_empty() {
+        arg_ptrs.push(push_cstr(writer, exec_path)?);
     } else {
-        argv.to_vec()
-    };
-    let mut arg_ptrs = Vec::with_capacity(eff_argv.len());
-    for a in &eff_argv {
-        let mut b = a.as_bytes().to_vec();
-        b.push(0);
-        arg_ptrs.push(push_bytes(writer, &b)?);
+        for a in argv {
+            arg_ptrs.push(push_cstr(writer, a)?);
+        }
     }
 
     // 4. 16 random bytes (`AT_RANDOM`), 16-byte aligned.
-    drop(push_bytes);
+    drop(push_cstr);
     cursor = (cursor & !15).checked_sub(16).ok_or(Errno::E2BIG)?;
     if cursor < stack_bottom {
         return Err(Errno::E2BIG);
@@ -622,8 +998,9 @@ where
     })
 }
 
-/// Resolve an executable path (including `#!` shebang scripts) from `VfsOps`, load it into a
-/// fresh [`AddressSpaceOps`], activate it on the current process, and return [`LoadedElf`].
+/// Resolve an executable path (including `#!` shebang scripts) from `VfsOps`, zero-copy demand-map
+/// it (and its optional `PT_INTERP` dynamic linker) into a fresh [`AddressSpaceOps`], activate it
+/// on the current process, and return [`LoadedElf`].
 pub fn exec_from_vfs(
     arch: ArchKind,
     base: &str,
@@ -631,6 +1008,7 @@ pub fn exec_from_vfs(
     argv: &[String],
     envp: &[String],
 ) -> SysResult<LoadedElf> {
+    let vfs = KernelServices::vfs().ok_or(Errno::ENOENT)?;
     let mut cur_path = normalize_path(base, path);
     let mut cur_argv: Vec<String> = if argv.is_empty() {
         vec![cur_path.clone()]
@@ -638,28 +1016,45 @@ pub fn exec_from_vfs(
         argv.to_vec()
     };
 
-    let mut image = Vec::new();
-    for depth in 0..=MAX_SHEBANG_DEPTH {
-        image = read_vfs_file("/", &cur_path)?;
-        if let Some((interp, opt_arg)) = parse_shebang(&image) {
-            if depth == MAX_SHEBANG_DEPTH {
-                return Err(Errno::ELOOP);
+    let mut head = [0u8; PAGE_SIZE];
+    let (main_file, main_meta) = {
+        let mut resolved: Option<(Arc<dyn FileOps>, ParsedElfMeta)> = None;
+        for depth in 0..=MAX_SHEBANG_DEPTH {
+            let file = vfs.open("/", &cur_path, OpenFlags::O_RDONLY, FileMode::reg(0))?;
+            let head_len = read_file_at(file.as_ref(), 0, &mut head)?;
+            if let Some((interp, opt_arg)) = parse_shebang(&head[..head_len]) {
+                if depth == MAX_SHEBANG_DEPTH {
+                    return Err(Errno::ELOOP);
+                }
+                let mut next_argv = Vec::with_capacity(cur_argv.len() + 2);
+                next_argv.push(interp.clone());
+                if let Some(arg) = opt_arg {
+                    next_argv.push(arg);
+                }
+                next_argv.push(cur_path.clone());
+                if cur_argv.len() > 1 {
+                    next_argv.extend_from_slice(&cur_argv[1..]);
+                }
+                cur_path = normalize_path("/", &interp);
+                cur_argv = next_argv;
+                continue;
             }
-            let mut next_argv = Vec::with_capacity(cur_argv.len() + 2);
-            next_argv.push(interp.clone());
-            if let Some(arg) = opt_arg {
-                next_argv.push(arg);
-            }
-            next_argv.push(cur_path.clone());
-            if cur_argv.len() > 1 {
-                next_argv.extend_from_slice(&cur_argv[1..]);
-            }
-            cur_path = normalize_path("/", &interp);
-            cur_argv = next_argv;
-        } else {
+            let meta = parse_elf_meta_from_file(file.as_ref(), &head[..head_len], arch)?;
+            resolved = Some((file, meta));
             break;
         }
-    }
+        resolved.ok_or(Errno::ENOEXEC)?
+    };
+
+    // Open & validate `PT_INTERP` BEFORE creating `new_aspace` so missing linker fails cleanly.
+    let interp_pair = if let Some(ref interp_path) = main_meta.interp {
+        let ifile = vfs.open("/", interp_path, OpenFlags::O_RDONLY, FileMode::reg(0))?;
+        let ihead_len = read_file_at(ifile.as_ref(), 0, &mut head)?;
+        let imeta = parse_elf_meta_from_file(ifile.as_ref(), &head[..ihead_len], arch)?;
+        Some((ifile, imeta))
+    } else {
+        None
+    };
 
     // Create a brand-new address space for the new image (or reuse current if factory absent).
     let (new_aspace, is_new) = match KernelServices::new_address_space() {
@@ -672,15 +1067,38 @@ pub fn exec_from_vfs(
         }
     };
 
+    let layout = UserLayout::for_arch(arch);
     let mut writer = AspaceWriter::new(Arc::clone(&new_aspace));
-    let loaded = load_elf_image(
+    let main_bias = if main_meta.header.e_type == ET_DYN {
+        layout.pie_base
+    } else {
+        0
+    };
+    let main_info = map_open_elf_file(&main_file, &main_meta, main_bias, &layout, &mut writer)?;
+
+    let (entry_va, interp_base) = if let Some((ref ifile, ref imeta)) = interp_pair {
+        let ibase = if imeta.header.e_type == ET_DYN {
+            layout.interp_base
+        } else {
+            0
+        };
+        let interp_info = map_open_elf_file(ifile, imeta, ibase, &layout, &mut writer)?;
+        (interp_info.entry, ibase)
+    } else {
+        (main_info.entry, 0)
+    };
+
+    let loaded = finish_loaded_elf(
         arch,
         &cur_path,
-        &image,
+        &main_meta.header,
+        main_info,
+        entry_va,
+        interp_base,
         &cur_argv,
         envp,
+        &layout,
         &mut writer,
-        |interp_path| read_vfs_file("/", interp_path),
     )?;
 
     if is_new {

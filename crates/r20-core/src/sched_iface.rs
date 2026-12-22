@@ -322,6 +322,11 @@ pub trait SchedOps: Send + Sync {
     }
     /// Wake a blocked task by [`TaskId`]. Returns `true` if the task was made runnable.
     fn wake_task(&self, task_id: TaskId) -> bool;
+    /// Synchronous-locality wake (`WF_SYNC`): hint that the waker is about to yield/block so
+    /// a single woken peer stays on the hot local CPU when idle, avoiding cross-CPU IPIs.
+    fn wake_task_sync(&self, task_id: TaskId) -> bool {
+        self.wake_task(task_id)
+    }
     fn exit_current(&self, code: i32) -> !;
     fn exit_group(&self, code: i32) -> !;
     fn clone_task(&self, args: &CloneArgs, parent_regs: &TrapRegs) -> SysResult<Tid>;

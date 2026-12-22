@@ -412,6 +412,58 @@ impl PageTableOps for X86PageTable {
         Ok(())
     }
 
+    fn map_4k_batch(
+        &mut self,
+        start_va: VirtAddr,
+        pas: &[PhysAddr],
+        flags: PageFlags,
+    ) -> SysResult<()> {
+        if pas.is_empty() {
+            return Ok(());
+        }
+        if !start_va.is_page_aligned() {
+            return Err(Errno::EINVAL);
+        }
+        let pte_flags = flags_to_pte(flags, false);
+        let mut idx = 0usize;
+        let mut active_checked: Option<bool> = None;
+
+        while idx < pas.len() {
+            let v = start_va.as_u64() + (idx * PAGE_SIZE) as u64;
+            let allow_user = flags.contains(PageFlags::USER) || v < USER_ADDR_LIMIT;
+
+            let pdpt_pa = self.ensure_next_table(self.root, pml4_index(v), allow_user)?;
+            let pd_pa = self.ensure_next_table(pdpt_pa, pdpt_index(v), allow_user)?;
+            let pde = unsafe { self.table_ref(pd_pa)[pd_index(v)] };
+            if (pde & (PTE_PRESENT | PTE_SW_MAPPED)) != 0 && (pde & PTE_HUGE) != 0 {
+                self.split_2m(VirtAddr::new(v))?;
+            }
+            let pt_pa = self.ensure_next_table(pd_pa, pd_index(v), allow_user)?;
+
+            let start_pti = pt_index(v);
+            let run = (512 - start_pti).min(pas.len() - idx);
+            let pt = unsafe { self.table_mut(pt_pa) };
+            for k in 0..run {
+                let pa = pas[idx + k];
+                if !pa.is_page_aligned() {
+                    return Err(Errno::EINVAL);
+                }
+                let pte = (pa.as_u64() & PTE_ADDR_MASK) | pte_flags;
+                let slot = &mut pt[start_pti + k];
+                let old_pte = *slot;
+                *slot = pte;
+                if (old_pte & PTE_PRESENT) != 0 {
+                    let is_act = *active_checked.get_or_insert_with(|| self.is_active());
+                    if is_act {
+                        self.flush_tlb_page(VirtAddr::new(v + (k * PAGE_SIZE) as u64));
+                    }
+                }
+            }
+            idx += run;
+        }
+        Ok(())
+    }
+
     fn map_2m(&mut self, va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> SysResult<()> {
         let align = HUGE_PAGE_SIZE as u64;
         if !va.is_aligned(align) || !pa.is_aligned(align) {
@@ -476,6 +528,49 @@ impl PageTableOps for X86PageTable {
             self.flush_tlb_page(va);
         }
         Ok(PhysAddr::new(pte & PTE_ADDR_MASK))
+    }
+
+    fn unmap_4k_range_no_tlb(&mut self, start_va: VirtAddr, num_pages: usize) {
+        if num_pages == 0 || !start_va.is_page_aligned() {
+            return;
+        }
+        let mut idx = 0usize;
+        while idx < num_pages {
+            let v = start_va.as_u64() + (idx * PAGE_SIZE) as u64;
+            let start_pti = pt_index(v);
+            let run = (512 - start_pti).min(num_pages - idx);
+
+            let pml4e = unsafe { self.table_ref(self.root)[pml4_index(v)] };
+            if (pml4e & PTE_PRESENT) == 0 {
+                idx += run;
+                continue;
+            }
+            let pdpt_pa = PhysAddr::new(pml4e & PTE_ADDR_MASK);
+            let pdpte = unsafe { self.table_ref(pdpt_pa)[pdpt_index(v)] };
+            if (pdpte & PTE_PRESENT) == 0 || (pdpte & PTE_HUGE) != 0 {
+                idx += run;
+                continue;
+            }
+            let pd_pa = PhysAddr::new(pdpte & PTE_ADDR_MASK);
+            let pde = unsafe { self.table_ref(pd_pa)[pd_index(v)] };
+            if (pde & (PTE_PRESENT | PTE_SW_MAPPED)) == 0 {
+                idx += run;
+                continue;
+            }
+            if (pde & PTE_HUGE) != 0 {
+                if self.split_2m(VirtAddr::new(v)).is_err() {
+                    idx += run;
+                    continue;
+                }
+            }
+            let pde_after = unsafe { self.table_ref(pd_pa)[pd_index(v)] };
+            let pt_pa = PhysAddr::new(pde_after & PTE_ADDR_MASK);
+            let pt = unsafe { self.table_mut(pt_pa) };
+            for slot in &mut pt[start_pti..start_pti + run] {
+                *slot = 0;
+            }
+            idx += run;
+        }
     }
 
     fn unmap_2m(&mut self, va: VirtAddr) -> SysResult<PhysAddr> {

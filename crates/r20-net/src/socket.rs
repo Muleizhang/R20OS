@@ -540,8 +540,15 @@ impl NetStack {
             Ipv4Route::Direct(next_hop) | Ipv4Route::Gateway(next_hop) => {
                 let now_ns = self.now_ns();
                 if let Some(dst_mac) = self.arp.lookup(next_hop, now_ns) {
-                    let frame = eth::build_frame(dst_mac, cfg.mac, ETH_P_IP, &ipv4_pkt);
-                    self.tx_eth_frame(&frame)
+                    let mut stack_buf = [0u8; 1536];
+                    if let Some(len) =
+                        eth::encode_frame_into(dst_mac, cfg.mac, ETH_P_IP, &ipv4_pkt, &mut stack_buf)
+                    {
+                        self.tx_eth_frame(&stack_buf[..len])
+                    } else {
+                        let frame = eth::build_frame(dst_mac, cfg.mac, ETH_P_IP, &ipv4_pkt);
+                        self.tx_eth_frame(&frame)
+                    }
                 } else {
                     if self.arp.enqueue_pending(next_hop, ipv4_pkt, now_ns) {
                         let req = ArpPacket::request(cfg.mac, cfg.ipv4, next_hop);
@@ -686,17 +693,27 @@ impl NetStack {
 
     /// Process a single raw Ethernet II frame received from a NIC.
     pub fn rx_eth_frame(self: &Arc<Self>, frame: &[u8]) {
+        let cfg = self.config();
+        let now_ns = self.now_ns();
+        self.rx_eth_frame_fast(frame, &cfg, now_ns, false);
+    }
+
+    fn rx_eth_frame_fast(
+        self: &Arc<Self>,
+        frame: &[u8],
+        cfg: &InterfaceConfig,
+        now_ns: u64,
+        csum_ok: bool,
+    ) {
         let Some((hdr, payload)) = EthHeader::parse(frame) else {
             return;
         };
-        let cfg = self.config();
         if !cfg.accepts_eth_dst(hdr.dst) {
             return;
         }
         match hdr.ethertype {
             ETH_P_ARP => {
                 if let Some(arp_pkt) = ArpPacket::parse(payload) {
-                    let now_ns = self.now_ns();
                     let action = self.arp.handle_packet(&arp_pkt, cfg.ipv4, cfg.mac, now_ns);
                     if let Some(reply_frame) = action.reply_frame {
                         let _ = self.tx_eth_frame(&reply_frame);
@@ -707,32 +724,49 @@ impl NetStack {
                     }
                 }
             }
-            ETH_P_IP => self.rx_ipv4(payload),
-            ETH_P_IPV6 => self.rx_ipv6(payload),
+            ETH_P_IP => self.rx_ipv4_fast(payload, cfg, now_ns, csum_ok),
+            ETH_P_IPV6 => self.rx_ipv6_fast(payload, cfg, now_ns, csum_ok),
             _ => {}
         }
     }
 
     /// Process an IPv4 packet (from Ethernet or Loopback), reassembling fragmented datagrams.
     pub fn rx_ipv4(self: &Arc<Self>, pkt: &[u8]) {
+        let cfg = self.config();
+        let now_ns = self.now_ns();
+        self.rx_ipv4_fast(pkt, &cfg, now_ns, false);
+    }
+
+    fn rx_ipv4_fast(
+        self: &Arc<Self>,
+        pkt: &[u8],
+        cfg: &InterfaceConfig,
+        now_ns: u64,
+        csum_ok: bool,
+    ) {
         let Some((hdr, payload)) = Ipv4Header::parse(pkt) else {
             return;
         };
-        let cfg = self.config();
         if !cfg.is_local_ipv4(hdr.dst) && hdr.dst != Ipv4Addr::BROADCAST {
             return;
         }
         if hdr.is_fragmented() {
-            let now_ns = self.now_ns();
             if let Some((full_hdr, full_payload)) = self.ipv4_frags.insert(&hdr, payload, now_ns) {
-                self.dispatch_ipv4(&full_hdr, &full_payload, &cfg);
+                self.dispatch_ipv4(&full_hdr, &full_payload, cfg, now_ns, false);
             }
             return;
         }
-        self.dispatch_ipv4(&hdr, payload, &cfg);
+        self.dispatch_ipv4(&hdr, payload, cfg, now_ns, csum_ok);
     }
 
-    fn dispatch_ipv4(self: &Arc<Self>, hdr: &Ipv4Header, payload: &[u8], cfg: &InterfaceConfig) {
+    fn dispatch_ipv4(
+        self: &Arc<Self>,
+        hdr: &Ipv4Header,
+        payload: &[u8],
+        cfg: &InterfaceConfig,
+        now_ns: u64,
+        csum_ok: bool,
+    ) {
         match hdr.protocol {
             IPPROTO_ICMP => match icmp::handle_icmpv4(hdr, payload, cfg) {
                 Icmpv4Action::None => {}
@@ -776,12 +810,22 @@ impl NetStack {
                 }
             },
             IPPROTO_UDP => {
-                self.udp
-                    .deliver(IpAddr::V4(hdr.src), IpAddr::V4(hdr.dst), payload);
+                self.udp.deliver_fast(
+                    IpAddr::V4(hdr.src),
+                    IpAddr::V4(hdr.dst),
+                    payload,
+                    csum_ok,
+                );
             }
             IPPROTO_TCP => {
-                self.tcp
-                    .deliver(self, IpAddr::V4(hdr.src), IpAddr::V4(hdr.dst), payload);
+                self.tcp.deliver_fast(
+                    self,
+                    IpAddr::V4(hdr.src),
+                    IpAddr::V4(hdr.dst),
+                    payload,
+                    now_ns,
+                    csum_ok,
+                );
             }
             _ => {}
         }
@@ -789,17 +833,27 @@ impl NetStack {
 
     /// Process an IPv6 packet (from Ethernet or Loopback).
     pub fn rx_ipv6(self: &Arc<Self>, pkt: &[u8]) {
+        let cfg = self.config();
+        let now_ns = self.now_ns();
+        self.rx_ipv6_fast(pkt, &cfg, now_ns, false);
+    }
+
+    fn rx_ipv6_fast(
+        self: &Arc<Self>,
+        pkt: &[u8],
+        cfg: &InterfaceConfig,
+        now_ns: u64,
+        csum_ok: bool,
+    ) {
         let Some((hdr, payload)) = Ipv6Header::parse(pkt) else {
             return;
         };
-        let cfg = self.config();
         if !cfg.is_local_ipv6(hdr.dst) && !ipv6::is_multicast(hdr.dst) {
             return;
         }
         match hdr.next_header {
             IPPROTO_ICMPV6 => {
-                let now_ns = self.now_ns();
-                let action = icmp::handle_icmpv6(&hdr, payload, &cfg, &self.ndp, now_ns);
+                let action = icmp::handle_icmpv6(&hdr, payload, cfg, &self.ndp, now_ns);
                 if let Some(rec) = action.echo_reply {
                     self.record_echo_reply(rec);
                 }
@@ -812,12 +866,22 @@ impl NetStack {
                 }
             }
             IPPROTO_UDP => {
-                self.udp
-                    .deliver(IpAddr::V6(hdr.src), IpAddr::V6(hdr.dst), payload);
+                self.udp.deliver_fast(
+                    IpAddr::V6(hdr.src),
+                    IpAddr::V6(hdr.dst),
+                    payload,
+                    csum_ok,
+                );
             }
             IPPROTO_TCP => {
-                self.tcp
-                    .deliver(self, IpAddr::V6(hdr.src), IpAddr::V6(hdr.dst), payload);
+                self.tcp.deliver_fast(
+                    self,
+                    IpAddr::V6(hdr.src),
+                    IpAddr::V6(hdr.dst),
+                    payload,
+                    now_ns,
+                    csum_ok,
+                );
             }
             _ => {}
         }
@@ -889,8 +953,10 @@ impl NetStack {
         let mut stack_devs: [Option<Arc<dyn NetDevice>>; 4] = [None, None, None, None];
         let mut overflow_devs = Vec::new();
         let stack_len = self.collect_active_devices(&mut stack_devs, &mut overflow_devs);
+        let mut now_ns = self.now_ns();
         if stack_len > 0 || !overflow_devs.is_empty() {
-            for _pass in 0..2 {
+            let cfg = self.config();
+            for _pass in 0..4 {
                 let mut nic_rx = 0usize;
                 self.in_rx_batch.store(true, Ordering::Release);
                 for dev in stack_devs[..stack_len]
@@ -903,9 +969,13 @@ impl NetStack {
                     }
                     let num_q = dev.num_queues().max(1);
                     for q in 0..num_q {
-                        nic_rx += dev.rx_poll_batch(q, NAPI_POLL_BUDGET, &mut |frame| {
-                            self.rx_eth_frame(frame);
-                        });
+                        nic_rx += dev.rx_poll_batch_ex(
+                            q,
+                            NAPI_POLL_BUDGET,
+                            &mut |frame, csum_ok| {
+                                self.rx_eth_frame_fast(frame, &cfg, now_ns, csum_ok);
+                            },
+                        );
                     }
                 }
                 self.in_rx_batch.store(false, Ordering::Release);
@@ -916,10 +986,10 @@ impl NetStack {
                 if nic_rx == 0 {
                     break;
                 }
+                now_ns = self.now_ns();
             }
         }
 
-        let now_ns = self.now_ns();
         if self.tcp.active_conn_count() > 0 {
             let last_t = self.last_tcp_timer_ns.load(Ordering::Relaxed);
             let manual = self.use_manual_clock.load(Ordering::Relaxed);

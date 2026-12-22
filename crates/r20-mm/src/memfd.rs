@@ -453,6 +453,23 @@ impl FileOps for MemfdFile {
         Ok(cloned)
     }
 
+    fn try_cached_mmap_frames(&self, start_page: u64, out: &mut [Option<FrameRef>]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let inner = self.inner.lock();
+        let mut count = 0usize;
+        for (&pg, frame) in inner.pages.range(start_page..) {
+            let expected = start_page + count as u64;
+            if pg != expected || count >= out.len() {
+                break;
+            }
+            out[count] = Some(frame.clone());
+            count += 1;
+        }
+        count
+    }
+
     fn seek(&self, pos: SeekFrom) -> SysResult<u64> {
         let mut inner = self.inner.lock();
         let new_pos: i128 = match pos {

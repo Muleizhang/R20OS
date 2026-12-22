@@ -434,6 +434,16 @@ pub trait FileOps: Send + Sync {
     fn splice_to(&self, _dst: &dyn FileOps, _len: usize) -> SysResult<usize> {
         Err(Errno::ENOSYS)
     }
+    /// Zero-copy `tee` up to `len` bytes from `self` into `dst` without consuming from `self`.
+    fn tee_to(&self, _dst: &dyn FileOps, _len: usize) -> SysResult<usize> {
+        Err(Errno::EINVAL)
+    }
+    /// Streaming zero-allocation `getdents64` directory entry reader.
+    /// Encodes `linux_dirent64` records directly into `out`, updating `*offset` monotonically.
+    /// Returns `Err(Errno::ENOSYS)` to fall back to `self.readdir()`.
+    fn read_dents(&self, _offset: &mut u64, _out: &mut [u8]) -> SysResult<usize> {
+        Err(Errno::ENOSYS)
+    }
     fn as_any(&self) -> &dyn Any;
 }
 

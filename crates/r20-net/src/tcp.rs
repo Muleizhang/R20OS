@@ -61,10 +61,10 @@ pub const TCP_DEFAULT_KEEPIDLE_S: u32 = 7200;
 pub const TCP_DEFAULT_KEEPINTVL_S: u32 = 75;
 pub const TCP_DEFAULT_KEEPCNT: u32 = 9;
 
-/// Default per-socket receive & send buffer sizes (1 MiB for high-BDP HTTPS / loopback loads,
+/// Default per-socket receive & send buffer sizes (2 MiB for high-BDP HTTPS / SLIRP / loopback,
 /// lazily allocated on first write/recv).
-pub const TCP_DEFAULT_RCVBUF: usize = 1024 * 1024;
-pub const TCP_DEFAULT_SNDBUF: usize = 1024 * 1024;
+pub const TCP_DEFAULT_RCVBUF: usize = 2 * 1024 * 1024;
+pub const TCP_DEFAULT_SNDBUF: usize = 2 * 1024 * 1024;
 /// Maximum congestion window (16 MiB).
 pub const TCP_MAX_CWND: u32 = 16 * 1024 * 1024;
 /// Initial RTO in milliseconds.
@@ -962,10 +962,24 @@ impl TcpTable {
 
     /// Demultiplex and process an incoming TCP segment over IPv4 or IPv6.
     pub fn deliver(&self, stack: &Arc<NetStack>, src_ip: IpAddr, dst_ip: IpAddr, tcp_bytes: &[u8]) {
+        self.deliver_fast(stack, src_ip, dst_ip, tcp_bytes, stack.now_ns(), false);
+    }
+
+    /// Fast-path TCP delivery reusing batch timestamp and skipping software checksum when
+    /// validated by hardware offload.
+    pub fn deliver_fast(
+        &self,
+        stack: &Arc<NetStack>,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        tcp_bytes: &[u8],
+        now_ns: u64,
+        skip_csum: bool,
+    ) {
         let Some((hdr, opts, payload)) = TcpHeader::parse(tcp_bytes) else {
             return;
         };
-        if !TcpHeader::verify_checksum(src_ip, dst_ip, tcp_bytes) {
+        if !skip_csum && !TcpHeader::verify_checksum(src_ip, dst_ip, tcp_bytes) {
             return;
         }
 
@@ -978,7 +992,7 @@ impl TcpTable {
 
         // 1. Exact 4-tuple active connection lookup (drops shard lock before touching socket!).
         if let Some(conn) = self.lookup_conn(tuple) {
-            conn.handle_segment(stack, &hdr, &opts, payload);
+            conn.handle_segment(stack, &hdr, &opts, payload, now_ns);
             return;
         }
 
@@ -2124,7 +2138,11 @@ impl TcpSocket {
                     !matches!(inner.state, TcpState::SynSent | TcpState::SynRcvd)
                 },
                 || {
-                    st_ref.poll_devices();
+                    if poll_nics {
+                        st_ref.poll_devices();
+                    } else {
+                        st_ref.drain_loopback();
+                    }
                 },
                 timeout_ns,
                 poll_nics,
@@ -2351,7 +2369,11 @@ impl TcpSocket {
                         || !matches!(inner.state, TcpState::Established | TcpState::CloseWait)
                 },
                 || {
-                    st_ref.poll_devices();
+                    if poll_nics {
+                        st_ref.poll_devices();
+                    } else {
+                        st_ref.drain_loopback();
+                    }
                 },
                 timeout_ns,
                 poll_nics,
@@ -2420,7 +2442,10 @@ impl TcpSocket {
                                     inner.loopback_peer.as_ref().and_then(|w| w.upgrade());
                             }
                             // Trigger Window Update ACK on zero-window reopen, small-window reopen,
-                            // mid-window drain (>= min(32 KiB, rcvbuf/4)), or newly consumed OOO/FIN.
+                            // newly consumed OOO/FIN, or when advertised window had shrunk below
+                            // half of `rcvbuf_size` and opened by >= min(128 KiB, rcvbuf/4).
+                            // Avoid spamming standalone window updates when peer already has
+                            // >= 50% of a 2 MiB window open.
                             let new_win_raw = inner.rcv_window_raw(false);
                             let new_adv = if inner.wscale_enabled {
                                 (new_win_raw as u32) << inner.rcv_wscale
@@ -2430,7 +2455,7 @@ impl TcpSocket {
                             let mss32 = (inner.mss.max(TCP_MIN_MSS)) as u32;
                             let half_buf = (inner.rcvbuf_size as u32) / 2;
                             let quarter_buf = ((inner.rcvbuf_size as u32) / 4)
-                                .min(32 * 1024)
+                                .min(128 * 1024)
                                 .max(mss32.saturating_mul(2))
                                 .min(half_buf.max(1024));
                             let small_step = mss32.saturating_mul(2).min(half_buf).max(1024);
@@ -2439,7 +2464,8 @@ impl TcpSocket {
                                 || (old_adv == 0 && new_adv >= mss32.min(half_buf).max(1024))
                                 || (old_adv < mss32.saturating_mul(4)
                                     && new_adv >= old_adv.saturating_add(small_step))
-                                || new_adv >= old_adv.saturating_add(quarter_buf);
+                                || (old_adv < half_buf
+                                    && new_adv >= old_adv.saturating_add(quarter_buf));
                             if should_update
                                 && matches!(
                                     inner.state,
@@ -2990,9 +3016,10 @@ impl TcpSocket {
         hdr: &TcpHeader,
         opts: &TcpOptions,
         payload: &[u8],
+        now_ns: u64,
     ) {
-        let now_ns = stack.now_ns();
         let now_ms = now_ns / 1_000_000;
+        let in_batch = stack.in_rx_batch();
         let mut tx_batch: Vec<TxSegment> = Vec::new();
         let mut wake_rx = false;
         let mut wake_tx = false;
@@ -3359,8 +3386,9 @@ impl TcpSocket {
                         ) && !payload.is_empty()
                         {
                             let old_rcv_nxt = inner.rcv_nxt;
+                            let was_empty = inner.recv_buf.is_empty();
                             let advanced = inner.ingest_payload(hdr.seq_num, payload);
-                            if advanced {
+                            if advanced && (!in_batch || was_empty) {
                                 wake_rx = true;
                             }
                             // ALWAYS schedule an ACK on data arrival (including when `recv_buf` is
@@ -3405,11 +3433,17 @@ impl TcpSocket {
                         // If flush_tx already emitted a segment carrying ACK with the updated rcv_nxt,
                         // we don't need an extra empty ACK!
                         if need_ack && tx_batch.len() == before_flush && inner.state != TcpState::Closed {
-                            // Inside a NIC RX burst, coalesce 1st pure in-order ACK (RFC 5681 §4.2:
-                            // ACK every 2nd segment or at end of RX batch via `flush_pending_acks`).
-                            if stack.in_rx_batch() && !immediate_ack && inner.unacked_rx_segs == 0 {
+                            // Inside a NIC RX burst, coalesce pure in-order ACKs up to 32 segments
+                            // whenever receive window headroom is ample (>= 64 KiB); `poll_devices`
+                            // always flushes all pending ACKs at the end of every RX pass.
+                            if in_batch
+                                && !immediate_ack
+                                && inner.unacked_rx_segs < 32
+                                && inner.recv_buf.free_space()
+                                    >= (inner.rcvbuf_size / 4).min(65_536)
+                            {
                                 inner.pending_ack = true;
-                                inner.unacked_rx_segs = 1;
+                                inner.unacked_rx_segs = inner.unacked_rx_segs.saturating_add(1);
                                 stack.tcp_table().note_pending_ack();
                             } else {
                                 let seq = inner.snd_nxt;

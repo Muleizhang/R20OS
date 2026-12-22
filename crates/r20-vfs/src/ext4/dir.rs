@@ -11,7 +11,7 @@ use r20_core::vfs_iface::{
 };
 
 use super::checksum::dir_block_checksum;
-use super::extent::{insert_extent_block, lookup_block};
+use super::extent::{insert_extent_block, lookup_block, lookup_extent_run_ro};
 use super::inode::{Ext4DiskInode, EXT4_INDEX_FL};
 use super::superblock::{
     read_u16_le, read_u32_le, write_u16_le, write_u32_le, EXT2_FLAGS_UNSIGNED_HASH,
@@ -88,9 +88,11 @@ fn is_dir_tail(buf: &[u8], off: usize) -> bool {
     ino == 0 && rec_len == 12 && name_len == 0 && ft == EXT4_FT_DIR_CSUM
 }
 
-/// Write/update the 12-byte `ext4_dir_entry_tail` checksum at the end of a linear dir block.
-pub fn stamp_dir_tail(core: &Ext4Core, dir_inode: &Ext4DiskInode, blk: &mut [u8]) {
-    if !core.sb.has_metadata_csum() || blk.len() < 12 {
+/// Write the 12-byte `ext4_dir_entry_tail` header sentinel without computing CRC32C yet
+/// (CRC32C is computed once per dirty directory block in `Ext4Core::flush_ordered()`).
+#[inline]
+pub fn prepare_dir_tail_slot(has_metadata_csum: bool, blk: &mut [u8]) {
+    if !has_metadata_csum || blk.len() < 12 {
         return;
     }
     let tail_off = blk.len() - 12;
@@ -98,7 +100,27 @@ pub fn stamp_dir_tail(core: &Ext4Core, dir_inode: &Ext4DiskInode, blk: &mut [u8]
     write_u16_le(blk, tail_off + 4, 12);
     blk[tail_off + 6] = 0;
     blk[tail_off + 7] = EXT4_FT_DIR_CSUM;
+}
+
+/// Write/update the 12-byte `ext4_dir_entry_tail` checksum at the end of a linear dir block.
+pub fn stamp_dir_tail(core: &Ext4Core, dir_inode: &Ext4DiskInode, blk: &mut [u8]) {
+    if !core.sb.has_metadata_csum() || blk.len() < 12 {
+        return;
+    }
+    let tail_off = blk.len() - 12;
+    prepare_dir_tail_slot(true, blk);
     let csum = dir_block_checksum(core.sb.csum_seed, dir_inode.ino, dir_inode.generation, blk);
+    write_u32_le(blk, tail_off + 8, csum);
+}
+
+/// Stamp the 12-byte `ext4_dir_entry_tail` CRC32C using explicit `(csum_seed, ino, generation)`.
+pub fn stamp_dir_tail_raw(csum_seed: u32, ino: u32, generation: u32, blk: &mut [u8]) {
+    if blk.len() < 12 {
+        return;
+    }
+    let tail_off = blk.len() - 12;
+    prepare_dir_tail_slot(true, blk);
+    let csum = dir_block_checksum(csum_seed, ino, generation, blk);
     write_u32_le(blk, tail_off + 8, csum);
 }
 
@@ -364,6 +386,110 @@ fn dx_search_entries(blk: &[u8], entries_off: usize, target_hash: u32) -> SysRes
     Ok(candidates)
 }
 
+/// Shared-read (`&Ext4Core`) directory lookup using only already-cached blocks (`None` on miss).
+pub fn dir_lookup_ro(
+    core: &Ext4Core,
+    dir_inode: &Ext4DiskInode,
+    name: &str,
+) -> Option<SysResult<u32>> {
+    if !dir_inode.is_dir() {
+        return Some(Err(Errno::ENOTDIR));
+    }
+    if dir_inode.is_htree_dir() && name != "." && name != ".." {
+        match dir_lookup_htree_ro(core, dir_inode, name) {
+            Some(Ok(Some(ino))) => return Some(Ok(ino)),
+            None => return None,
+            Some(Ok(None)) | Some(Err(_)) => {}
+        }
+    }
+    let bs = core.sb.block_size as u64;
+    let num_blocks = ((dir_inode.size + bs - 1) / bs) as u32;
+    for lb in 0..num_blocks {
+        let phys_opt = match lookup_extent_run_ro(core, dir_inode, lb, 1)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Some((phys, _, unwritten)) = phys_opt {
+            if unwritten {
+                continue;
+            }
+            let blk = core.peek_block_slice(phys)?;
+            if let Some(ino) = search_dir_block(blk, name) {
+                return Some(Ok(ino));
+            }
+        }
+    }
+    Some(Err(Errno::ENOENT))
+}
+
+fn dx_lookup_level_ro(
+    core: &Ext4Core,
+    dir_inode: &Ext4DiskInode,
+    node_blk: &[u8],
+    entries_off: usize,
+    indirect_levels: u8,
+    target_hash: u32,
+    name: &str,
+) -> Option<SysResult<Option<u32>>> {
+    let entries = match dx_search_entries(node_blk, entries_off, target_hash) {
+        Ok(e) => e,
+        Err(e) => return Some(Err(e)),
+    };
+    for &(_, blk_num) in &entries {
+        let phys_opt = match lookup_extent_run_ro(core, dir_inode, blk_num, 1)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Some((phys, _, false)) = phys_opt {
+            let blk = core.peek_block_slice(phys)?;
+            if indirect_levels == 0 {
+                if let Some(ino) = search_dir_block(blk, name) {
+                    return Some(Ok(Some(ino)));
+                }
+            } else {
+                match dx_lookup_level_ro(
+                    core,
+                    dir_inode,
+                    blk,
+                    8,
+                    indirect_levels - 1,
+                    target_hash,
+                    name,
+                )? {
+                    Ok(Some(ino)) => return Some(Ok(Some(ino))),
+                    Ok(None) => {}
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+    }
+    Some(Ok(None))
+}
+
+fn dir_lookup_htree_ro(
+    core: &Ext4Core,
+    dir_inode: &Ext4DiskInode,
+    name: &str,
+) -> Option<SysResult<Option<u32>>> {
+    let (root_phys, _, _) = match lookup_extent_run_ro(core, dir_inode, 0, 1)? {
+        Ok(Some(v)) => v,
+        Ok(None) => return Some(Ok(None)),
+        Err(e) => return Some(Err(e)),
+    };
+    let root_blk = core.peek_block_slice(root_phys)?;
+    if root_blk.len() < 40 {
+        return Some(Ok(None));
+    }
+    let hash_version = root_blk[24 + 4];
+    let info_len = root_blk[24 + 5] as usize;
+    let indirect_levels = root_blk[24 + 6];
+    if info_len != 8 || indirect_levels > 2 {
+        return Some(Ok(None));
+    }
+    let h = dx_hash(hash_version, name.as_bytes(), &core.sb.hash_seed, core.sb.s_flags);
+    dx_lookup_level_ro(core, dir_inode, root_blk, 24 + info_len, indirect_levels, h, name)
+}
+
 /// Look up `name` in directory `dir_inode` using HTree when `EXT4_INDEX_FL` is set, with clean
 /// linear scan fallback.
 pub fn dir_lookup(core: &mut Ext4Core, dir_inode: &Ext4DiskInode, name: &str) -> SysResult<u32> {
@@ -500,10 +626,206 @@ pub fn dir_readdir(core: &mut Ext4Core, dir_inode: &Ext4DiskInode) -> SysResult<
     Ok(out)
 }
 
-/// Return true if directory contains only `.` and `..`.
+/// Encode one `struct linux_dirent64` record directly into `out[pos..]`.
+#[inline]
+fn encode_linux_dirent64(
+    out: &mut [u8],
+    pos: &mut usize,
+    ino: u64,
+    d_off: i64,
+    d_type: u8,
+    name: &[u8],
+) -> bool {
+    let raw_len = 19usize.saturating_add(name.len()).saturating_add(1);
+    let reclen = (raw_len + 7) & !7;
+    if reclen > u16::MAX as usize || *pos + reclen > out.len() {
+        return false;
+    }
+    let p = *pos;
+    out[p..p + 8].copy_from_slice(&ino.to_le_bytes());
+    out[p + 8..p + 16].copy_from_slice(&d_off.to_le_bytes());
+    out[p + 16..p + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+    out[p + 18] = d_type;
+    out[p + 19..p + 19 + name.len()].copy_from_slice(name);
+    out[p + 19 + name.len()..p + reclen].fill(0);
+    *pos = p + reclen;
+    true
+}
+
+#[inline]
+fn stream_dir_block(
+    blk: &[u8],
+    lb: u32,
+    start_off: usize,
+    has_ft: bool,
+    offset: &mut u64,
+    out: &mut [u8],
+    written: &mut usize,
+) -> SysResult<bool> {
+    let mut off = start_off;
+    while off + 8 <= blk.len() {
+        if is_dir_tail(blk, off) {
+            break;
+        }
+        let ino = read_u32_le(blk, off);
+        let rec_len = read_u16_le(blk, off + 4) as usize;
+        let name_len = blk[off + 6] as usize;
+        let ft = if has_ft { blk[off + 7] } else { EXT4_FT_UNKNOWN };
+        if rec_len < 8 || off + rec_len > blk.len() {
+            break;
+        }
+        let next_off = off + rec_len;
+        let next_cookie = if next_off + 8 > blk.len() || is_dir_tail(blk, next_off) {
+            (lb as u64 + 1) << 20
+        } else {
+            ((lb as u64) << 20) | (next_off as u64)
+        };
+        if ino != 0 && off + 8 + name_len <= next_off {
+            let name = &blk[off + 8..off + 8 + name_len];
+            if !encode_linux_dirent64(
+                out,
+                written,
+                ino as u64,
+                next_cookie as i64,
+                ext4_ft_to_dt(ft),
+                name,
+            ) {
+                if *written == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                *offset = ((lb as u64) << 20) | (off as u64);
+                return Ok(true); // buffer full
+            }
+            *offset = next_cookie;
+        }
+        off = next_off;
+    }
+    *offset = (lb as u64 + 1) << 20;
+    Ok(false)
+}
+
+/// Zero-allocation streaming `getdents64` under shared `&Ext4Core` read lock (`None` on cache miss).
+pub fn dir_read_dents_ro(
+    core: &Ext4Core,
+    dir_inode: &Ext4DiskInode,
+    offset: &mut u64,
+    out: &mut [u8],
+) -> Option<SysResult<usize>> {
+    if !dir_inode.is_dir() {
+        return Some(Err(Errno::ENOTDIR));
+    }
+    let bs = core.sb.block_size as u64;
+    let num_blocks = ((dir_inode.size + bs - 1) / bs) as u32;
+    let has_ft = core.sb.has_filetype();
+    let start_lb = (*offset >> 20) as u32;
+    let mut cur_off = (*offset & 0xF_FFFF) as usize;
+    if start_lb >= num_blocks {
+        return Some(Ok(0));
+    }
+    let saved_offset = *offset;
+    let mut written = 0usize;
+
+    for lb in start_lb..num_blocks {
+        let phys_opt = match lookup_extent_run_ro(core, dir_inode, lb, 1) {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => {
+                *offset = saved_offset;
+                return Some(Err(e));
+            }
+            None => {
+                *offset = saved_offset;
+                return None;
+            }
+        };
+        if let Some((phys, _, unwritten)) = phys_opt {
+            if !unwritten {
+                let Some(blk) = core.peek_block_slice(phys) else {
+                    *offset = saved_offset;
+                    return None;
+                };
+                match stream_dir_block(blk, lb, cur_off, has_ft, offset, out, &mut written) {
+                    Ok(true) => return Some(Ok(written)),
+                    Ok(false) => {}
+                    Err(e) => {
+                        *offset = saved_offset;
+                        return Some(Err(e));
+                    }
+                }
+            }
+        }
+        cur_off = 0;
+    }
+    *offset = (num_blocks as u64) << 20;
+    Some(Ok(written))
+}
+
+/// Zero-allocation streaming `getdents64` directly into `out`, advancing opaque cursor `offset`.
+pub fn dir_read_dents(
+    core: &mut Ext4Core,
+    dir_inode: &Ext4DiskInode,
+    offset: &mut u64,
+    out: &mut [u8],
+) -> SysResult<usize> {
+    if !dir_inode.is_dir() {
+        return Err(Errno::ENOTDIR);
+    }
+    let bs = core.sb.block_size as u64;
+    let num_blocks = ((dir_inode.size + bs - 1) / bs) as u32;
+    let has_ft = core.sb.has_filetype();
+    let start_lb = (*offset >> 20) as u32;
+    let mut cur_off = (*offset & 0xF_FFFF) as usize;
+    if start_lb >= num_blocks {
+        return Ok(0);
+    }
+    let mut written = 0usize;
+
+    for lb in start_lb..num_blocks {
+        if let Some((phys, unwritten)) = lookup_block(core, dir_inode, lb)? {
+            if !unwritten {
+                let blk = core.read_block_shared(phys)?;
+                if stream_dir_block(&blk, lb, cur_off, has_ft, offset, out, &mut written)? {
+                    return Ok(written);
+                }
+            }
+        }
+        cur_off = 0;
+    }
+    *offset = (num_blocks as u64) << 20;
+    Ok(written)
+}
+
+/// Return true if directory contains only `.` and `..` (zero heap allocations).
 pub fn dir_is_empty(core: &mut Ext4Core, dir_inode: &Ext4DiskInode) -> SysResult<bool> {
-    let entries = dir_readdir(core, dir_inode)?;
-    Ok(entries.iter().all(|e| e.name == "." || e.name == ".."))
+    if !dir_inode.is_dir() {
+        return Err(Errno::ENOTDIR);
+    }
+    let bs = core.sb.block_size as u64;
+    let num_blocks = ((dir_inode.size + bs - 1) / bs) as u32;
+    for lb in 0..num_blocks {
+        if let Some((phys, false)) = lookup_block(core, dir_inode, lb)? {
+            let blk = core.read_block_shared(phys)?;
+            let mut off = 0usize;
+            while off + 8 <= blk.len() {
+                if is_dir_tail(&blk, off) {
+                    break;
+                }
+                let ino = read_u32_le(&blk, off);
+                let rec_len = read_u16_le(&blk, off + 4) as usize;
+                let name_len = blk[off + 6] as usize;
+                if rec_len < 8 || off + rec_len > blk.len() {
+                    break;
+                }
+                if ino != 0 && off + 8 + name_len <= off + rec_len {
+                    let name = &blk[off + 8..off + 8 + name_len];
+                    if name != b"." && name != b".." {
+                        return Ok(false);
+                    }
+                }
+                off += rec_len;
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Initialize a brand-new directory inode with block 0 containing `.` and `..` (and tail checksum).
@@ -662,66 +984,78 @@ pub fn dir_add_entry(
     clear_htree_if_needed(core, dir_inode)?;
 
     let bs = core.sb.block_size;
-    let tail_len = if core.sb.has_metadata_csum() { 12 } else { 0 };
+    let has_csum = core.sb.has_metadata_csum();
+    let tail_len = if has_csum { 12 } else { 0 };
     let usable = bs - tail_len;
     let needed = entry_rec_len(name.len());
     let ft_byte = if core.sb.has_filetype() { file_type } else { 0 };
+    let dir_ino = dir_inode.ino;
+    let dir_gen = dir_inode.generation;
 
     let num_blocks = ((dir_inode.size + bs as u64 - 1) / bs as u64) as u32;
     for lb in 0..num_blocks {
         let Some((phys, false)) = lookup_block(core, dir_inode, lb)? else {
             continue;
         };
-        let mut blk = core.read_block(phys)?;
-        let mut off = 0usize;
-        while off + 8 <= usable {
-            if is_dir_tail(&blk, off) {
-                break;
+        // Locate a free or splittable slot without cloning the 4 KiB block first.
+        let found_slot: Option<(usize, usize, Option<usize>)> = {
+            let blk = core.read_block_shared(phys)?;
+            let mut off = 0usize;
+            let mut hit = None;
+            while off + 8 <= usable {
+                if is_dir_tail(&blk, off) {
+                    break;
+                }
+                let ino = read_u32_le(&blk, off);
+                let rec_len = read_u16_le(&blk, off + 4) as usize;
+                let name_len = blk[off + 6] as usize;
+                if rec_len < 8 || off + rec_len > bs {
+                    break;
+                }
+                let eff_rec_len = if off + rec_len > usable {
+                    usable - off
+                } else {
+                    rec_len
+                };
+                if ino == 0 && eff_rec_len >= needed {
+                    hit = Some((off, eff_rec_len, None));
+                    break;
+                }
+                if ino != 0 {
+                    let actual = entry_rec_len(name_len);
+                    if eff_rec_len >= actual + needed {
+                        hit = Some((off, eff_rec_len, Some(actual)));
+                        break;
+                    }
+                }
+                off += rec_len;
             }
-            let ino = read_u32_le(&blk, off);
-            let rec_len = read_u16_le(&blk, off + 4) as usize;
-            let name_len = blk[off + 6] as usize;
-            if rec_len < 8 || off + rec_len > bs {
-                break;
-            }
+            hit
+        };
 
-            // Clamp effective record end to `usable` if tail is present.
-            let eff_rec_len = if off + rec_len > usable {
-                usable - off
+        if let Some((off, eff_rec_len, split_actual)) = found_slot {
+            // Mutate staged metadata block in-place (zero 4 KiB clone/free on hot dir) and
+            // defer directory tail CRC32C until `flush_ordered()`.
+            let blk = core.ensure_meta_dirty_mut(phys)?;
+            if let Some(actual) = split_actual {
+                let new_off = off + actual;
+                let new_rec_len = eff_rec_len - actual;
+                write_u16_le(blk, off + 4, actual as u16);
+                write_u32_le(blk, new_off, child_ino);
+                write_u16_le(blk, new_off + 4, new_rec_len as u16);
+                blk[new_off + 6] = name.len() as u8;
+                blk[new_off + 7] = ft_byte;
+                blk[new_off + 8..new_off + 8 + name.len()].copy_from_slice(name.as_bytes());
             } else {
-                rec_len
-            };
-
-            if ino == 0 && eff_rec_len >= needed {
-                // Reuse deleted entry slot directly.
-                write_u32_le(&mut blk, off, child_ino);
-                write_u16_le(&mut blk, off + 4, eff_rec_len as u16);
+                write_u32_le(blk, off, child_ino);
+                write_u16_le(blk, off + 4, eff_rec_len as u16);
                 blk[off + 6] = name.len() as u8;
                 blk[off + 7] = ft_byte;
                 blk[off + 8..off + 8 + name.len()].copy_from_slice(name.as_bytes());
-                stamp_dir_tail(core, dir_inode, &mut blk);
-                core.write_meta_block(phys, blk);
-                return Ok(());
             }
-
-            if ino != 0 {
-                let actual = entry_rec_len(name_len);
-                if eff_rec_len >= actual + needed {
-                    // Split slack space at end of existing entry.
-                    let new_off = off + actual;
-                    let new_rec_len = eff_rec_len - actual;
-                    write_u16_le(&mut blk, off + 4, actual as u16);
-                    write_u32_le(&mut blk, new_off, child_ino);
-                    write_u16_le(&mut blk, new_off + 4, new_rec_len as u16);
-                    blk[new_off + 6] = name.len() as u8;
-                    blk[new_off + 7] = ft_byte;
-                    blk[new_off + 8..new_off + 8 + name.len()].copy_from_slice(name.as_bytes());
-                    stamp_dir_tail(core, dir_inode, &mut blk);
-                    core.write_meta_block(phys, blk);
-                    return Ok(());
-                }
-            }
-            off += rec_len;
+            prepare_dir_tail_slot(has_csum, blk);
+            core.mark_dir_tail_dirty(phys, dir_ino, dir_gen);
+            return Ok(());
         }
     }
 
@@ -733,8 +1067,9 @@ pub fn dir_add_entry(
     blk[6] = name.len() as u8;
     blk[7] = ft_byte;
     blk[8..8 + name.len()].copy_from_slice(name.as_bytes());
-    stamp_dir_tail(core, dir_inode, &mut blk);
+    prepare_dir_tail_slot(has_csum, &mut blk);
     core.write_meta_block(new_phys, blk);
+    core.mark_dir_tail_dirty(new_phys, dir_ino, dir_gen);
 
     insert_extent_block(core, dir_inode, num_blocks, new_phys)?;
     dir_inode.size = (num_blocks as u64 + 1) * bs as u64;
@@ -749,42 +1084,54 @@ pub fn dir_remove_entry(
 ) -> SysResult<u32> {
     clear_htree_if_needed(core, dir_inode)?;
     let bs = core.sb.block_size as u64;
+    let has_csum = core.sb.has_metadata_csum();
     let num_blocks = ((dir_inode.size + bs - 1) / bs) as u32;
+    let dir_ino = dir_inode.ino;
+    let dir_gen = dir_inode.generation;
 
     for lb in 0..num_blocks {
         let Some((phys, false)) = lookup_block(core, dir_inode, lb)? else {
             continue;
         };
-        let mut blk = core.read_block(phys)?;
-        let mut off = 0usize;
-        let mut prev_off: Option<usize> = None;
-
-        while off + 8 <= blk.len() {
-            if is_dir_tail(&blk, off) {
-                break;
-            }
-            let ino = read_u32_le(&blk, off);
-            let rec_len = read_u16_le(&blk, off + 4) as usize;
-            let name_len = blk[off + 6] as usize;
-            if rec_len < 8 || off + rec_len > blk.len() {
-                break;
-            }
-            if ino != 0
-                && off + 8 + name_len <= off + rec_len
-                && &blk[off + 8..off + 8 + name_len] == name.as_bytes()
-            {
-                if let Some(poff) = prev_off {
-                    let prev_rec = read_u16_le(&blk, poff + 4) as usize;
-                    write_u16_le(&mut blk, poff + 4, (prev_rec + rec_len) as u16);
-                } else {
-                    write_u32_le(&mut blk, off, 0);
+        let found: Option<(u32, usize, usize, Option<usize>)> = {
+            let blk = core.read_block_shared(phys)?;
+            let mut off = 0usize;
+            let mut prev_off: Option<usize> = None;
+            let mut hit = None;
+            while off + 8 <= blk.len() {
+                if is_dir_tail(&blk, off) {
+                    break;
                 }
-                stamp_dir_tail(core, dir_inode, &mut blk);
-                core.write_meta_block(phys, blk);
-                return Ok(ino);
+                let ino = read_u32_le(&blk, off);
+                let rec_len = read_u16_le(&blk, off + 4) as usize;
+                let name_len = blk[off + 6] as usize;
+                if rec_len < 8 || off + rec_len > blk.len() {
+                    break;
+                }
+                if ino != 0
+                    && off + 8 + name_len <= off + rec_len
+                    && &blk[off + 8..off + 8 + name_len] == name.as_bytes()
+                {
+                    hit = Some((ino, off, rec_len, prev_off));
+                    break;
+                }
+                prev_off = Some(off);
+                off += rec_len;
             }
-            prev_off = Some(off);
-            off += rec_len;
+            hit
+        };
+
+        if let Some((ino, off, rec_len, prev_off)) = found {
+            let blk = core.ensure_meta_dirty_mut(phys)?;
+            if let Some(poff) = prev_off {
+                let prev_rec = read_u16_le(blk, poff + 4) as usize;
+                write_u16_le(blk, poff + 4, (prev_rec + rec_len) as u16);
+            } else {
+                write_u32_le(blk, off, 0);
+            }
+            prepare_dir_tail_slot(has_csum, blk);
+            core.mark_dir_tail_dirty(phys, dir_ino, dir_gen);
+            return Ok(ino);
         }
     }
     Err(Errno::ENOENT)
@@ -802,41 +1149,55 @@ pub fn dir_update_entry(
         clear_htree_if_needed(core, dir_inode)?;
     }
     let bs = core.sb.block_size as u64;
+    let has_csum = core.sb.has_metadata_csum();
     let num_blocks = ((dir_inode.size + bs - 1) / bs) as u32;
     let has_ft = core.sb.has_filetype();
+    let is_htree = dir_inode.is_htree_dir();
+    let dir_ino = dir_inode.ino;
+    let dir_gen = dir_inode.generation;
 
     for lb in 0..num_blocks {
         let Some((phys, false)) = lookup_block(core, dir_inode, lb)? else {
             continue;
         };
-        let mut blk = core.read_block(phys)?;
-        let mut off = 0usize;
-        while off + 8 <= blk.len() {
-            if is_dir_tail(&blk, off) {
-                break;
-            }
-            let ino = read_u32_le(&blk, off);
-            let rec_len = read_u16_le(&blk, off + 4) as usize;
-            let name_len = blk[off + 6] as usize;
-            if rec_len < 8 || off + rec_len > blk.len() {
-                break;
-            }
-            if ino != 0
-                && off + 8 + name_len <= off + rec_len
-                && &blk[off + 8..off + 8 + name_len] == name.as_bytes()
-            {
-                write_u32_le(&mut blk, off, new_ino);
-                if has_ft {
-                    blk[off + 7] = new_ft;
+        let found: Option<(u32, usize)> = {
+            let blk = core.read_block_shared(phys)?;
+            let mut off = 0usize;
+            let mut hit = None;
+            while off + 8 <= blk.len() {
+                if is_dir_tail(&blk, off) {
+                    break;
                 }
-                // Only stamp linear tail if block actually has a linear tail (don't clobber dx_root).
-                if !dir_inode.is_htree_dir() || lb > 0 {
-                    stamp_dir_tail(core, dir_inode, &mut blk);
+                let ino = read_u32_le(&blk, off);
+                let rec_len = read_u16_le(&blk, off + 4) as usize;
+                let name_len = blk[off + 6] as usize;
+                if rec_len < 8 || off + rec_len > blk.len() {
+                    break;
                 }
-                core.write_meta_block(phys, blk);
-                return Ok(ino);
+                if ino != 0
+                    && off + 8 + name_len <= off + rec_len
+                    && &blk[off + 8..off + 8 + name_len] == name.as_bytes()
+                {
+                    hit = Some((ino, off));
+                    break;
+                }
+                off += rec_len;
             }
-            off += rec_len;
+            hit
+        };
+
+        if let Some((ino, off)) = found {
+            let blk = core.ensure_meta_dirty_mut(phys)?;
+            write_u32_le(blk, off, new_ino);
+            if has_ft {
+                blk[off + 7] = new_ft;
+            }
+            // Only mark linear tail if block actually has a linear tail (don't clobber dx_root).
+            if !is_htree || lb > 0 {
+                prepare_dir_tail_slot(has_csum, blk);
+                core.mark_dir_tail_dirty(phys, dir_ino, dir_gen);
+            }
+            return Ok(ino);
         }
     }
     Err(Errno::ENOENT)

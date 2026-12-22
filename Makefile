@@ -14,6 +14,8 @@ PROFILE      ?= release
 ARCH         ?= x86_64
 SMP          ?= 4
 GUI_DISPLAY  ?= auto
+MEMORY       ?=
+MEMORY_FLAG  := $(if $(MEMORY),--memory $(MEMORY),)
 
 ifeq ($(PROFILE),release)
 CARGO_PROFILE_FLAG := --release
@@ -78,12 +80,12 @@ images:
 run:
 	@test -f $(BUILD_DIR)/r20-$(ARCH).elf || $(MAKE) build-$(ARCH)
 	@test -f $(BUILD_DIR)/initramfs-$(ARCH).cpio -a -f $(BUILD_DIR)/ext4.img -a -f $(BUILD_DIR)/fat32.img || $(MAKE) images
-	$(PYTHON) tools/run_qemu.py --arch $(ARCH) --smp $(SMP) --mode interactive
+	$(PYTHON) tools/run_qemu.py --arch $(ARCH) --smp $(SMP) $(MEMORY_FLAG) --mode interactive
 
 run-gui:
 	@test -f $(BUILD_DIR)/r20-$(ARCH).elf || $(MAKE) build-$(ARCH)
 	@test -f $(BUILD_DIR)/initramfs-$(ARCH).cpio -a -f $(BUILD_DIR)/ext4.img -a -f $(BUILD_DIR)/fat32.img || $(MAKE) images
-	$(PYTHON) tools/run_qemu.py --arch $(ARCH) --smp $(SMP) --mode gui --display $(GUI_DISPLAY)
+	$(PYTHON) tools/run_qemu.py --arch $(ARCH) --smp $(SMP) $(MEMORY_FLAG) --mode gui --display $(GUI_DISPLAY)
 
 desktop-image:
 	$(PYTHON) tools/mk_desktop_rootfs.py
@@ -92,7 +94,7 @@ run-desktop:
 	@test -f $(BUILD_DIR)/r20-$(ARCH).elf || $(MAKE) build-$(ARCH)
 	@test -f $(BUILD_DIR)/initramfs-$(ARCH).cpio || $(PYTHON) tools/mk_initramfs.py
 	@test -f $(BUILD_DIR)/desktop-$(ARCH).img || $(MAKE) desktop-image
-	$(PYTHON) tools/run_qemu.py --arch $(ARCH) --smp $(SMP) --mode desktop --display $(GUI_DISPLAY)
+	$(PYTHON) tools/run_qemu.py --arch $(ARCH) --smp $(SMP) $(MEMORY_FLAG) --mode desktop --display $(GUI_DISPLAY)
 
 verify-desktop: build-x86_64
 	@test -f $(BUILD_DIR)/initramfs-x86_64.cpio || $(PYTHON) tools/mk_initramfs.py

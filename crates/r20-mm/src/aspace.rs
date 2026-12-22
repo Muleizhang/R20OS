@@ -602,6 +602,8 @@ impl AddressSpaceInner {
     }
 
     /// Unmap all hardware mappings in `[start, end)`, splitting partial 2 MiB THPs automatically.
+    /// Uses stack-chunked extraction + batched leaf-PT `unmap_4k_range_no_tlb` so `madvise` /
+    /// `munmap` avoid temporary key `Vec`s, redundant 4-level PT walks, and per-page `invlpg`.
     /// Returns the removed `FrameRef`s so callers can drop them outside locks if desired.
     fn unmap_mappings_in_range(
         &mut self,
@@ -614,20 +616,60 @@ impl AddressSpaceInner {
             return Ok(Vec::new());
         }
         self.split_partial_huge_overlaps(start, end, tlb, thp_counters)?;
-        let keys = self.overlapping_mapping_keys(start, end);
-        let mut dropped_frames = Vec::with_capacity(keys.len());
 
-        for key in keys {
-            if let Some(entry) = self.remove_mapping(key) {
-                let va = VirtAddr::new(key);
-                if entry.is_huge() {
-                    let _ = self.pt.unmap_2m(va);
-                    tlb.add_range(va, HUGE_PAGE_SIZE);
-                } else {
-                    let _ = self.pt.unmap_4k(va);
-                    tlb.add_page(va);
+        let mut dropped_frames = Vec::new();
+        let mut cursor = start.as_u64();
+        let end_u64 = end.as_u64();
+        let mut chunk_keys = [0u64; 64];
+
+        while cursor < end_u64 {
+            let mut count = 0usize;
+            for (&k, _) in self.mappings.range(cursor..end_u64) {
+                chunk_keys[count] = k;
+                count += 1;
+                if count == chunk_keys.len() {
+                    break;
                 }
-                dropped_frames.push(entry.frame);
+            }
+            if count == 0 {
+                break;
+            }
+            cursor = chunk_keys[count - 1].saturating_add(PAGE_SIZE as u64);
+
+            let mut run_start = 0u64;
+            let mut run_len = 0usize;
+            for &key in &chunk_keys[..count] {
+                if let Some(entry) = self.remove_mapping(key) {
+                    if entry.is_huge() {
+                        if run_len > 0 {
+                            let rva = VirtAddr::new(run_start);
+                            self.pt.unmap_4k_range_no_tlb(rva, run_len);
+                            tlb.add_range(rva, run_len * PAGE_SIZE);
+                            run_len = 0;
+                        }
+                        let va = VirtAddr::new(key);
+                        let _ = self.pt.unmap_2m(va);
+                        tlb.add_range(va, HUGE_PAGE_SIZE);
+                    } else {
+                        if run_len > 0 && key == run_start + (run_len * PAGE_SIZE) as u64 {
+                            run_len += 1;
+                        } else {
+                            if run_len > 0 {
+                                let rva = VirtAddr::new(run_start);
+                                self.pt.unmap_4k_range_no_tlb(rva, run_len);
+                                tlb.add_range(rva, run_len * PAGE_SIZE);
+                            }
+                            run_start = key;
+                            run_len = 1;
+                        }
+                    }
+                    dropped_frames.push(entry.frame);
+                }
+            }
+            if run_len > 0 {
+                let rva = VirtAddr::new(run_start);
+                self.pt.unmap_4k_range_no_tlb(rva, run_len);
+                tlb.add_range(rva, run_len * PAGE_SIZE);
             }
         }
         Ok(dropped_frames)
@@ -1126,22 +1168,17 @@ impl AddressSpace {
     }
 
     /// Resolve a COW write fault on an already-present 4 KiB mapping at `page_va`.
+    /// Takes `old_pa` already fetched by the caller to avoid redundant `BTreeMap` lookups.
     /// Returns `(old_frame_to_drop, needs_remote_tlb_flush)`.
     fn resolve_cow_4k_locked(
         &self,
         inner: &mut AddressSpaceInner,
         page_va: VirtAddr,
+        old_pa: PhysAddr,
         vma_prot: MmapProt,
         tlb: Option<&mut TlbBatch>,
     ) -> SysResult<(Option<FrameRef>, bool)> {
         let key = page_va.as_u64();
-        let old_pa = inner
-            .mappings
-            .get(&key)
-            .ok_or(Errno::EFAULT)?
-            .frame
-            .pa();
-
         let new_flags = (vma_prot.to_page_flags() | PageFlags::WRITE).difference(PageFlags::COW);
         let rc = self.frame_alloc().ref_count(old_pa);
 
@@ -1166,20 +1203,28 @@ impl AddressSpace {
             self.copy_phys_page(new_frame.pa(), old_pa);
 
             inner.pt.map_4k(page_va, new_frame.pa(), new_flags)?;
-            let old_entry = inner.insert_mapping(
-                key,
-                MappedEntry {
-                    frame: new_frame,
-                    flags: new_flags,
-                },
-            );
+            let old_frame = if let Some(entry) = inner.mappings.get_mut(&key) {
+                let prev = core::mem::replace(&mut entry.frame, new_frame);
+                entry.flags = new_flags;
+                Some(prev)
+            } else {
+                inner
+                    .insert_mapping(
+                        key,
+                        MappedEntry {
+                            frame: new_frame,
+                            flags: new_flags,
+                        },
+                    )
+                    .map(|e| e.frame)
+            };
             if let Some(t) = tlb {
                 t.add_page(page_va);
             }
             self.thp_counters
                 .cow_copies_4k
                 .fetch_add(1, Ordering::Relaxed);
-            Ok((old_entry.map(|e| e.frame), true))
+            Ok((old_frame, true))
         }
     }
 }
@@ -1925,9 +1970,16 @@ impl AddressSpaceOps for AddressSpace {
                                 // Shared 2 MiB THP -> automatic split/demote into 512 x 4 KiB COW pages,
                                 // then resolve COW ONLY on the faulted 4 KiB page!
                                 inner.split_huge_mapping(map_key, &mut tlb, &self.thp_counters)?;
+                                let split_pa = inner
+                                    .mappings
+                                    .get(&page_va.as_u64())
+                                    .ok_or(Errno::EFAULT)?
+                                    .frame
+                                    .pa();
                                 let (dropped, _) = self.resolve_cow_4k_locked(
                                     &mut inner,
                                     page_va,
+                                    split_pa,
                                     vma_prot,
                                     Some(&mut tlb),
                                 )?;
@@ -1939,8 +1991,13 @@ impl AddressSpaceOps for AddressSpace {
                         } else {
                             // Fast 4 KiB COW path: avoids zeroing 536-byte `TlbBatch` and duplicate
                             // local `invlpg` when no remote CPU shares this address space!
-                            let (dropped, needs_remote) =
-                                self.resolve_cow_4k_locked(&mut inner, page_va, vma_prot, None)?;
+                            let (dropped, needs_remote) = self.resolve_cow_4k_locked(
+                                &mut inner,
+                                page_va,
+                                cur_pa,
+                                vma_prot,
+                                None,
+                            )?;
                             if needs_remote {
                                 let cur_cpu = current_cpu_id() % MAX_CPUS;
                                 let remote_active =
@@ -2044,12 +2101,12 @@ impl AddressSpaceOps for AddressSpace {
             let (file, file_byte_off, is_shared, snap_vma_end) = file_fetch.unwrap();
             let file_page_idx = file_byte_off / PAGE_SIZE as u64;
 
-            let mut fault_around: [Option<FrameRef>; 15] = [const { None }; 15];
+            let mut fault_around: [Option<FrameRef>; 255] = [const { None }; 255];
             let mut fault_around_len = 0usize;
 
             let (frame, is_private_owned_copy) = match file.mmap_frame(file_page_idx) {
                 Ok(file_frame) => {
-                    if !fault.is_write {
+                    if !fault.is_write || is_shared {
                         let max_extra = (((snap_vma_end
                             .as_u64()
                             .saturating_sub(page_va.as_u64()))
@@ -2090,6 +2147,7 @@ impl AddressSpaceOps for AddressSpace {
 
             // Re-acquire `AddressSpace` lock and strictly re-verify VMA identity, offset, sharedness,
             // AND permissions (closing any TOCTOU window with concurrent `mprotect`/`munmap`/`mmap`).
+            let mut frame_opt = Some(frame);
             let map_result: SysResult<bool> = {
                 let mut inner = self.inner.lock();
                 let cur_vma = inner.vmas.find(fault_va).ok_or(Errno::EFAULT)?;
@@ -2130,13 +2188,72 @@ impl AddressSpaceOps for AddressSpace {
                         cur_vma_prot.to_page_flags().difference(PageFlags::WRITE) | PageFlags::COW
                     };
 
-                    inner.pt.map_4k(page_va, frame.pa(), flags)?;
-                    inner.insert_mapping(page_va.as_u64(), MappedEntry { frame: frame.clone(), flags });
+                    // Batch-map faulted page + contiguous unmapped fault-around pages (up to 256
+                    // pages = 1 MiB) in ONE leaf-PT walk via `map_4k_batch`!
+                    let mut batch_pas = [PhysAddr::ZERO; 256];
+                    let mut batch_len = 1usize;
+                    let primary_frame = frame_opt.take().unwrap();
+                    batch_pas[0] = primary_frame.pa();
 
-                    // Best-effort fault-around: map already-cached consecutive file pages inside
-                    // `cur_vma` in the same lock hold (strictly honoring `cur_vma.end` & COW flags).
-                    for (i, slot) in fault_around[..fault_around_len].iter_mut().enumerate() {
-                        let Some(next_va) = page_va.checked_add(((i + 1) * PAGE_SIZE) as u64) else {
+                    let max_prefix = (((cur_vma_end
+                        .as_u64()
+                        .saturating_sub(page_va.as_u64()))
+                        / PAGE_SIZE as u64)
+                        .saturating_sub(1) as usize)
+                        .min(fault_around_len);
+                    let fast_empty = max_prefix > 0
+                        && inner.mappings_empty_in(
+                            VirtAddr::new(page_va.as_u64() + PAGE_SIZE as u64),
+                            VirtAddr::new(
+                                page_va.as_u64() + ((max_prefix + 1) * PAGE_SIZE) as u64,
+                            ),
+                        );
+
+                    let mut prefix_end = 0usize;
+                    while prefix_end < max_prefix {
+                        let next_va =
+                            VirtAddr::new(page_va.as_u64() + ((prefix_end + 1) * PAGE_SIZE) as u64);
+                        if !fast_empty && inner.find_mapping_key(next_va).is_some() {
+                            break;
+                        }
+                        if let Some(ref extra) = fault_around[prefix_end] {
+                            batch_pas[batch_len] = extra.pa();
+                            batch_len += 1;
+                            prefix_end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    inner.pt.map_4k_batch(page_va, &batch_pas[..batch_len], flags)?;
+                    inner.insert_mapping(
+                        page_va.as_u64(),
+                        MappedEntry {
+                            frame: primary_frame,
+                            flags,
+                        },
+                    );
+                    for i in 0..prefix_end {
+                        if let Some(extra_frame) = fault_around[i].take() {
+                            let next_va = page_va.as_u64() + ((i + 1) * PAGE_SIZE) as u64;
+                            inner.insert_mapping(
+                                next_va,
+                                MappedEntry {
+                                    frame: extra_frame,
+                                    flags,
+                                },
+                            );
+                        }
+                    }
+
+                    // Map any remaining non-contiguous cached fault-around pages cleanly.
+                    for (i, slot) in fault_around[prefix_end..fault_around_len]
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        let idx = prefix_end + i;
+                        let Some(next_va) = page_va.checked_add(((idx + 1) * PAGE_SIZE) as u64)
+                        else {
                             break;
                         };
                         if next_va >= cur_vma_end {
@@ -2164,7 +2281,7 @@ impl AddressSpaceOps for AddressSpace {
                 }
             };
             // Drop any unused frames cleanly outside `self.inner` lock!
-            drop(frame);
+            drop(frame_opt);
             drop(fault_around);
             if map_result? {
                 return Ok(());
@@ -2211,7 +2328,13 @@ impl AddressSpaceOps for AddressSpace {
                         || vma.kind == VmaKind::Vdso
                         || vma.kind == VmaKind::DeviceMmio;
 
-                    // Walk ONLY populated pages belonging to this VMA directly in O(k).
+                    // Walk ONLY populated pages belonging to this VMA directly in O(k), batching
+                    // contiguous 4 KiB child mappings with matching flags via `map_4k_batch`.
+                    let mut run_start = 0u64;
+                    let mut run_flags = PageFlags::empty();
+                    let mut run_pas = [PhysAddr::ZERO; 64];
+                    let mut run_len = 0usize;
+
                     for (&key, entry) in inner
                         .mappings
                         .range_mut(vma.start.as_u64()..vma.end.as_u64())
@@ -2241,10 +2364,37 @@ impl AddressSpaceOps for AddressSpace {
                         };
 
                         if is_huge {
+                            if run_len > 0 {
+                                child_pt.map_4k_batch(
+                                    VirtAddr::new(run_start),
+                                    &run_pas[..run_len],
+                                    run_flags,
+                                )?;
+                                run_len = 0;
+                            }
                             child_pt.map_2m(va, pa, child_flags)?;
                             child_huge_count += 1;
                         } else {
-                            child_pt.map_4k(va, pa, child_flags)?;
+                            let extends = run_len > 0
+                                && run_len < run_pas.len()
+                                && child_flags == run_flags
+                                && key == run_start + (run_len * PAGE_SIZE) as u64;
+                            if extends {
+                                run_pas[run_len] = pa;
+                                run_len += 1;
+                            } else {
+                                if run_len > 0 {
+                                    child_pt.map_4k_batch(
+                                        VirtAddr::new(run_start),
+                                        &run_pas[..run_len],
+                                        run_flags,
+                                    )?;
+                                }
+                                run_start = key;
+                                run_flags = child_flags;
+                                run_pas[0] = pa;
+                                run_len = 1;
+                            }
                         }
                         child_mappings.insert(
                             key,
@@ -2253,6 +2403,13 @@ impl AddressSpaceOps for AddressSpace {
                                 flags: child_flags,
                             },
                         );
+                    }
+                    if run_len > 0 {
+                        child_pt.map_4k_batch(
+                            VirtAddr::new(run_start),
+                            &run_pas[..run_len],
+                            run_flags,
+                        )?;
                     }
                 }
                 Ok(())

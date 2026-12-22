@@ -167,7 +167,7 @@ pub fn print_boot_banner(boot_info: &BootInfo, cfg: &BootConfig<'_>) {
 
     r20_core::kprintln!("============================================================");
     r20_core::kinfo!(
-        "R20 OS v0.2.0 | arch={} | cpus={} | mode={}",
+        "R20 OS v0.3.0 | arch={} | cpus={} | mode={}",
         boot_info.arch.as_str(),
         boot_info.cpu_count,
         cfg.mode.as_str()

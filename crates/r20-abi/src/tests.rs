@@ -1631,7 +1631,7 @@ fn test_fstat_statx_getdents64_and_madvise_thp() {
     let dfd = current_process()
         .fd_table
         .lock()
-        .alloc(Arc::new(MockDir), false, Some(String::from("/bin")))
+        .alloc(Arc::new(MockDir), false, Some(Arc::from("/bin")))
         .unwrap();
     let mut dbuf = [0u8; 32]; // Small buffer -> forces pagination across 2 calls!
     let n1 = call_x86(nr_x86_64::NR_GETDENTS64, [dfd as usize, dbuf.as_mut_ptr() as usize, dbuf.len(), 0, 0, 0]);

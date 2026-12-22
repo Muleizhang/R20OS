@@ -479,6 +479,23 @@ impl UdpTable {
         }
         self.deliver_direct(src_ip, hdr.src_port, dst_ip, hdr.dst_port, payload)
     }
+
+    /// Fast-path UDP delivery skipping software checksum verification when hardware already validated it.
+    pub fn deliver_fast(
+        &self,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        udp_bytes: &[u8],
+        skip_csum: bool,
+    ) -> bool {
+        if !skip_csum {
+            return self.deliver(src_ip, dst_ip, udp_bytes);
+        }
+        let Some((hdr, payload)) = UdpHeader::parse(udp_bytes) else {
+            return false;
+        };
+        self.deliver_direct(src_ip, hdr.src_port, dst_ip, hdr.dst_port, payload)
+    }
 }
 
 impl Default for UdpTable {
@@ -614,6 +631,7 @@ struct UdpInner {
     shut_wr: bool,
     so_error: i32,
     rcv_timeout_ns: Option<u64>,
+    last_tx_loopback: bool,
 }
 
 /// Dual-stack IPv4/IPv6 UDP socket.
@@ -655,6 +673,7 @@ impl UdpSocket {
                     shut_wr: false,
                     so_error: 0,
                     rcv_timeout_ns: None,
+                    last_tx_loopback: false,
                 },
                 LockRank::Socket,
             ),
@@ -866,17 +885,19 @@ impl UdpSocket {
 
         let (dst_ip, dst_port, ttl, broadcast) = if let Some(a) = dest {
             let (dip, dport) = self.normalize_addr(a)?;
-            let inner = self.inner.lock();
+            let mut inner = self.inner.lock();
             if inner.shut_wr {
                 return Err(Errno::EPIPE);
             }
+            inner.last_tx_loopback = dip.is_loopback();
             (dip, dport, inner.ttl, inner.broadcast)
         } else {
-            let inner = self.inner.lock();
+            let mut inner = self.inner.lock();
             if inner.shut_wr {
                 return Err(Errno::EPIPE);
             }
             let (dip, dport) = inner.peer.ok_or(Errno::EDESTADDRREQ)?;
+            inner.last_tx_loopback = dip.is_loopback();
             (dip, dport, inner.ttl, inner.broadcast)
         };
 
@@ -1058,7 +1079,9 @@ impl UdpSocket {
                     return Err(Errno::EAGAIN);
                 }
                 let lo_only = inner.local_ip.is_loopback()
-                    || inner.peer.map_or(false, |(ip, _)| ip.is_loopback());
+                    || inner
+                        .peer
+                        .map_or(inner.last_tx_loopback, |(ip, _)| ip.is_loopback());
                 let need_nic = !lo_only
                     && stack.as_ref().map_or(false, |s| s.has_external_devices());
                 (inner.rcv_timeout_ns, need_nic)
@@ -1072,7 +1095,11 @@ impl UdpSocket {
                 },
                 || {
                     if let Some(ref st) = st_ref {
-                        st.poll_devices();
+                        if poll_nics {
+                            st.poll_devices();
+                        } else {
+                            st.drain_loopback();
+                        }
                     }
                 },
                 timeout_ns,

@@ -1116,7 +1116,7 @@ impl WaitQueue {
         };
         if let Some(tid) = popped {
             if let Some(sched) = crate::services::sched() {
-                sched.wake_task(tid);
+                sched.wake_task_sync(tid);
             }
         }
         self.notify_subscribers(0);
@@ -1139,7 +1139,7 @@ impl WaitQueue {
             loop {
                 let mut batch = [TaskId::INVALID; BATCH];
                 let mut count = 0usize;
-                {
+                let more_left = {
                     let mut waiters = self.waiters.lock();
                     let take = remaining.min(BATCH).min(waiters.len());
                     for slot in batch.iter_mut().take(take) {
@@ -1147,18 +1147,23 @@ impl WaitQueue {
                         count += 1;
                     }
                     self.waiter_count.store(waiters.len(), Ordering::Release);
-                }
+                    !waiters.is_empty()
+                };
                 if count == 0 {
                     break;
                 }
                 if let Some(sched) = crate::services::sched() {
-                    for &tid in &batch[..count] {
-                        sched.wake_task(tid);
+                    if total == 0 && count == 1 && !more_left {
+                        sched.wake_task_sync(batch[0]);
+                    } else {
+                        for &tid in &batch[..count] {
+                            sched.wake_task(tid);
+                        }
                     }
                 }
                 total += count;
                 remaining -= count;
-                if remaining == 0 {
+                if remaining == 0 || !more_left {
                     break;
                 }
             }

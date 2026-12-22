@@ -13,15 +13,18 @@ use r20_core::errno::{Errno, SysResult};
 use r20_core::hal::ArchKind;
 use r20_core::sched_iface::SignalSet;
 use r20_core::services::KernelServices;
-use r20_core::sync::{PollEvents, WaitQueue, WaitToken};
+use r20_core::sync::{LockRank, PollEvents, SpinLock, WaitQueue, WaitToken};
 use r20_core::time::{ClockId, Timespec, Timeval};
 use r20_core::vfs_iface::{FileMode, FileOps, KStat, KStatFs, OpenFlags, SeekFrom};
 
 use crate::process::{
-    create_abi_pipe, current_clock_timespec, current_process, drive_io_poll_flags,
-    fcntl_record_lock, monotonic_now_ns, normalize_path, release_posix_locks_on_close, AbiEpoll,
-    AbiEventFd, AbiMemFd, AbiPipeRead, AbiPipeWrite, AbiTimerFd, FdEntry, SocketFdAdapter,
-    DEFAULT_PIPE_CAPACITY,
+    current_clock_timespec, current_process, drive_io_poll_flags, fcntl_record_lock,
+    is_clean_abs_path, monotonic_now_ns, normalize_path, release_posix_locks_on_close, AbiEpoll,
+    FdEntry, SocketFdAdapter, DEFAULT_PIPE_CAPACITY,
+};
+#[cfg(test)]
+use crate::process::{
+    create_abi_pipe, AbiEventFd, AbiMemFd, AbiPipeRead, AbiPipeWrite, AbiTimerFd,
 };
 use crate::syscall::net::maybe_deliver_sigpipe;
 use crate::types::{
@@ -39,11 +42,46 @@ use crate::types::{
 };
 use crate::usercopy::{
     copy_from_user, copy_to_user, read_user_cstr, read_user_val, validate_user_range,
-    write_user_val, MAX_USER_RW_LEN, PATH_MAX, UIO_MAXIOV,
+    with_user_cstr, write_user_val, MAX_USER_RW_LEN, PATH_MAX, UIO_MAXIOV,
 };
 
 /// Stack buffer threshold for zero-heap-allocation hot-path I/O syscalls.
 const STACK_IO_BUF: usize = 4096;
+/// Pooled reusable bounce buffer size (64 KiB) for large `read`/`write`/`pread`/`pwrite`.
+const POOL_IO_BUF: usize = 65536;
+const POOL_IO_MAX_BUFS: usize = 16;
+
+/// Lock-light pool of reusable 64 KiB I/O bounce buffers (never held across blocking I/O).
+/// Eliminates buddy page allocation + 64 KiB zero-fill + free on every 64 KiB read/write!
+static IO_SCRATCH_POOL: SpinLock<Vec<Vec<u8>>> =
+    SpinLock::with_rank(Vec::new(), LockRank::File);
+
+struct PooledIoBuf(Vec<u8>);
+
+impl PooledIoBuf {
+    #[inline]
+    fn acquire(len: usize) -> Self {
+        if len <= POOL_IO_BUF {
+            if let Some(buf) = IO_SCRATCH_POOL.lock().pop() {
+                return Self(buf);
+            }
+            return Self(vec![0u8; POOL_IO_BUF]);
+        }
+        Self(vec![0u8; len])
+    }
+}
+
+impl Drop for PooledIoBuf {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0.len() == POOL_IO_BUF {
+            let mut pool = IO_SCRATCH_POOL.lock();
+            if pool.len() < POOL_IO_MAX_BUFS {
+                pool.push(core::mem::take(&mut self.0));
+            }
+        }
+    }
+}
 
 /// Invoke `f` with a zeroed stack slice of exact length `len` (`<= STACK_IO_BUF`), avoiding
 /// zeroing unused tail bytes on small `read`/`write`/`pread`/`pwrite` syscalls.
@@ -124,10 +162,10 @@ pub fn sys_read(fd: i32, buf_ptr: usize, count: usize) -> SysResult<usize> {
             Ok(n)
         });
     }
-    let mut kbuf = vec![0u8; len];
-    let n = file.read(&mut kbuf)?;
+    let mut kbuf = PooledIoBuf::acquire(len);
+    let n = file.read(&mut kbuf.0[..len])?;
     if n > 0 {
-        copy_to_user(va, &kbuf[..n])?;
+        copy_to_user(va, &kbuf.0[..n])?;
     }
     Ok(n)
 }
@@ -145,9 +183,9 @@ pub fn sys_write(fd: i32, buf_ptr: usize, count: usize) -> SysResult<usize> {
             file.write(buf)
         })
     } else {
-        let mut kbuf = vec![0u8; len];
-        copy_from_user(&mut kbuf, va)?;
-        file.write(&kbuf)
+        let mut kbuf = PooledIoBuf::acquire(len);
+        copy_from_user(&mut kbuf.0[..len], va)?;
+        file.write(&kbuf.0[..len])
     };
     maybe_deliver_sigpipe(res, 0)
 }
@@ -172,10 +210,10 @@ pub fn sys_pread64(fd: i32, buf_ptr: usize, count: usize, offset: i64) -> SysRes
             Ok(n)
         });
     }
-    let mut kbuf = vec![0u8; len];
-    let n = file.pread(offset as u64, &mut kbuf)?;
+    let mut kbuf = PooledIoBuf::acquire(len);
+    let n = file.pread(offset as u64, &mut kbuf.0[..len])?;
     if n > 0 {
-        copy_to_user(va, &kbuf[..n])?;
+        copy_to_user(va, &kbuf.0[..n])?;
     }
     Ok(n)
 }
@@ -196,9 +234,9 @@ pub fn sys_pwrite64(fd: i32, buf_ptr: usize, count: usize, offset: i64) -> SysRe
             file.pwrite(offset as u64, buf)
         });
     }
-    let mut kbuf = vec![0u8; len];
-    copy_from_user(&mut kbuf, va)?;
-    file.pwrite(offset as u64, &kbuf)
+    let mut kbuf = PooledIoBuf::acquire(len);
+    copy_from_user(&mut kbuf.0[..len], va)?;
+    file.pwrite(offset as u64, &kbuf.0[..len])
 }
 
 pub fn sys_readv(fd: i32, iov_ptr: usize, iovcnt: usize) -> SysResult<usize> {
@@ -388,21 +426,27 @@ pub fn sys_openat(
     raw_flags: u32,
     mode: u32,
 ) -> SysResult<usize> {
-    let path = read_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX)?;
     let flags = open_flags_from_user(arch, raw_flags);
     let proc = current_process();
-    let base = proc.resolve_at_base(dirfd, &path)?;
     let umask = proc.umask.load(Ordering::Relaxed);
     let eff_mode = FileMode::reg(mode & !umask & 0o7777);
-
     let vfs = KernelServices::vfs().ok_or(Errno::ENOENT)?;
-    let file = vfs.open(&base, &path, flags, eff_mode)?;
-    let full_path = normalize_path(&base, &path);
-    let fd = proc
-        .fd_table
-        .lock()
-        .alloc(file, flags.is_cloexec(), Some(full_path))?;
-    Ok(fd as usize)
+
+    with_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX, |path| {
+        proc.with_at_base(dirfd, path, |base| {
+            let file = vfs.open(base, path, flags, eff_mode)?;
+            let full_path: Arc<str> = if is_clean_abs_path(path) {
+                Arc::from(path)
+            } else {
+                Arc::from(normalize_path(base, path))
+            };
+            let fd = proc
+                .fd_table
+                .lock()
+                .alloc(file, flags.is_cloexec(), Some(full_path))?;
+            Ok(fd as usize)
+        })
+    })
 }
 
 pub fn sys_openat2(
@@ -476,16 +520,19 @@ pub fn sys_newfstatat(
     statbuf: usize,
     flags: u32,
 ) -> SysResult<usize> {
-    let path = read_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX)?;
-    let ks = if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-        get_fd_file(dirfd)?.stat()?
-    } else {
-        let proc = current_process();
-        let base = proc.resolve_at_base(dirfd, &path)?;
-        let vfs = KernelServices::vfs().ok_or(Errno::ENOENT)?;
-        let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-        vfs.stat(&base, &path, follow)?
-    };
+    let ks = with_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX, |path| {
+        if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+            get_fd_file(dirfd)?.stat()
+        } else {
+            let vfs = KernelServices::vfs().ok_or(Errno::ENOENT)?;
+            let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+            if path.starts_with('/') {
+                vfs.stat("/", path, follow)
+            } else {
+                current_process().with_at_base(dirfd, path, |base| vfs.stat(base, path, follow))
+            }
+        }
+    })?;
     write_arch_stat(arch, statbuf, &ks)?;
     Ok(0)
 }
@@ -497,29 +544,38 @@ pub fn sys_statx(
     _mask: u32,
     statxbuf: usize,
 ) -> SysResult<usize> {
-    let path = read_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX)?;
-    let ks = if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-        get_fd_file(dirfd)?.stat()?
-    } else {
-        let proc = current_process();
-        let base = proc.resolve_at_base(dirfd, &path)?;
-        let vfs = KernelServices::vfs().ok_or(Errno::ENOENT)?;
-        let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-        vfs.stat(&base, &path, follow)?
-    };
+    let ks = with_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX, |path| {
+        if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+            get_fd_file(dirfd)?.stat()
+        } else {
+            let vfs = KernelServices::vfs().ok_or(Errno::ENOENT)?;
+            let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+            if path.starts_with('/') {
+                vfs.stat("/", path, follow)
+            } else {
+                current_process().with_at_base(dirfd, path, |base| vfs.stat(base, path, follow))
+            }
+        }
+    })?;
     let sx = Statx::from_kstat(&ks);
     write_user_val(VirtAddr::new(statxbuf as u64), &sx)?;
     Ok(0)
 }
 
 pub fn sys_faccessat(dirfd: i32, pathname: usize, _mode: u32, flags: u32) -> SysResult<usize> {
-    let path = read_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX)?;
-    let proc = current_process();
-    let base = proc.resolve_at_base(dirfd, &path)?;
     let vfs = KernelServices::vfs().ok_or(Errno::ENOENT)?;
     let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-    let _ = vfs.stat(&base, &path, follow)?;
-    Ok(0)
+    with_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX, |path| {
+        if path.starts_with('/') {
+            let _ = vfs.stat("/", path, follow)?;
+            Ok(0)
+        } else {
+            current_process().with_at_base(dirfd, path, |base| {
+                let _ = vfs.stat(base, path, follow)?;
+                Ok(0)
+            })
+        }
+    })
 }
 
 pub fn sys_getdents64(fd: i32, dirp: usize, count: usize) -> SysResult<usize> {
@@ -532,11 +588,44 @@ pub fn sys_getdents64(fd: i32, dirp: usize, count: usize) -> SysResult<usize> {
         let entry = tbl.get(fd).ok_or(Errno::EBADF)?;
         (entry.file, entry.dir_offset)
     };
+    let cap = count.min(MAX_USER_RW_LEN);
+
+    // Zero-allocation streaming fast path (ext4 / tmpfs): writes `linux_dirent64` directly
+    // into a stack or pooled kernel scratch buffer without allocating `Vec<Dirent>` + `String`s.
+    let mut stream_off = start_idx as u64;
+    let stream_res = if cap <= STACK_IO_BUF {
+        let mut stack_buf = [0u8; STACK_IO_BUF];
+        match file.read_dents(&mut stream_off, &mut stack_buf[..cap]) {
+            Ok(0) => Some(Ok(0)),
+            Ok(n) => {
+                copy_to_user(VirtAddr::new(dirp as u64), &stack_buf[..n])?;
+                let _ = proc.fd_table.lock().set_dir_offset(fd, stream_off as usize);
+                Some(Ok(n))
+            }
+            Err(Errno::ENOSYS) => None,
+            Err(e) => Some(Err(e)),
+        }
+    } else {
+        let mut pooled = PooledIoBuf::acquire(cap);
+        match file.read_dents(&mut stream_off, &mut pooled.0[..cap]) {
+            Ok(0) => Some(Ok(0)),
+            Ok(n) => {
+                copy_to_user(VirtAddr::new(dirp as u64), &pooled.0[..n])?;
+                let _ = proc.fd_table.lock().set_dir_offset(fd, stream_off as usize);
+                Some(Ok(n))
+            }
+            Err(Errno::ENOSYS) => None,
+            Err(e) => Some(Err(e)),
+        }
+    };
+    if let Some(res) = stream_res {
+        return res;
+    }
+
     let entries = file.readdir()?;
     if start_idx >= entries.len() {
         return Ok(0);
     }
-    let cap = count.min(MAX_USER_RW_LEN);
     let mut out = Vec::with_capacity(cap.min(4096));
     let mut next_idx = start_idx;
 
@@ -574,26 +663,30 @@ pub fn sys_getdents64(fd: i32, dirp: usize, count: usize) -> SysResult<usize> {
 }
 
 pub fn sys_mkdirat(dirfd: i32, pathname: usize, mode: u32) -> SysResult<usize> {
-    let path = read_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX)?;
     let proc = current_process();
-    let base = proc.resolve_at_base(dirfd, &path)?;
     let umask = proc.umask.load(Ordering::Relaxed);
     let vfs = KernelServices::vfs().ok_or(Errno::ENOSYS)?;
-    vfs.mkdir(&base, &path, FileMode::dir(mode & !umask & 0o7777))?;
-    Ok(0)
+    with_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX, |path| {
+        proc.with_at_base(dirfd, path, |base| {
+            vfs.mkdir(base, path, FileMode::dir(mode & !umask & 0o7777))?;
+            Ok(0)
+        })
+    })
 }
 
 pub fn sys_unlinkat(dirfd: i32, pathname: usize, flags: u32) -> SysResult<usize> {
-    let path = read_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX)?;
     let proc = current_process();
-    let base = proc.resolve_at_base(dirfd, &path)?;
     let vfs = KernelServices::vfs().ok_or(Errno::ENOSYS)?;
-    if (flags & AT_REMOVEDIR) != 0 {
-        vfs.rmdir(&base, &path)?;
-    } else {
-        vfs.unlink(&base, &path)?;
-    }
-    Ok(0)
+    with_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX, |path| {
+        proc.with_at_base(dirfd, path, |base| {
+            if (flags & AT_REMOVEDIR) != 0 {
+                vfs.rmdir(base, path)?;
+            } else {
+                vfs.unlink(base, path)?;
+            }
+            Ok(0)
+        })
+    })
 }
 
 pub fn sys_renameat2(
@@ -910,11 +1003,12 @@ pub fn sys_fcntl(arch: ArchKind, fd: i32, cmd: u32, arg: usize) -> SysResult<usi
         }
         F_GETPIPE_SZ => {
             let file = get_fd_file(fd)?;
+            #[cfg(test)]
             if let Some(p) = file.as_any().downcast_ref::<AbiPipeRead>() {
-                Ok(p.capacity())
-            } else {
-                Ok(DEFAULT_PIPE_CAPACITY)
+                return Ok(p.capacity());
             }
+            let _ = file;
+            Ok(DEFAULT_PIPE_CAPACITY)
         }
         F_SETPIPE_SZ => {
             let _ = get_fd_file(fd)?;
@@ -998,6 +1092,7 @@ pub fn sys_ioctl(fd: i32, cmd: usize, arg: usize) -> SysResult<usize> {
                 write_user_val(VirtAddr::new(arg as u64), &n)?;
                 return Ok(0);
             }
+            #[cfg(test)]
             if let Some(pipe) = file.as_any().downcast_ref::<AbiPipeRead>() {
                 let n = pipe.available().min(i32::MAX as usize) as i32;
                 write_user_val(VirtAddr::new(arg as u64), &n)?;
@@ -1173,16 +1268,20 @@ pub fn sys_pipe2(arch: ArchKind, pipefd_ptr: usize, raw_flags: u32) -> SysResult
     let (r_file, w_file): (Arc<dyn FileOps>, Arc<dyn FileOps>) = match KernelServices::vfs() {
         Some(vfs) => match vfs.create_pipe(oflags) {
             Ok(pair) => pair,
+            #[cfg(test)]
             Err(Errno::ENOSYS) => {
                 let (r, w) = create_abi_pipe(oflags);
                 (r, w)
             }
             Err(e) => return Err(e),
         },
+        #[cfg(test)]
         None => {
             let (r, w) = create_abi_pipe(oflags);
             (r, w)
         }
+        #[cfg(not(test))]
+        None => return Err(Errno::ENOSYS),
     };
 
     let proc = current_process();
@@ -1355,6 +1454,7 @@ pub fn sys_tee(fd_in: i32, fd_out: i32, len: usize, _flags: u32) -> SysResult<us
     if len == 0 {
         return Ok(0);
     }
+    #[cfg(test)]
     if let Some(pipe_r) = in_file.as_any().downcast_ref::<AbiPipeRead>() {
         // Fast path: zero-copy Arc page chunk duplication between AbiPipes.
         if let Some(pipe_w) = out_file.as_any().downcast_ref::<AbiPipeWrite>() {
@@ -1376,7 +1476,7 @@ pub fn sys_tee(fd_in: i32, fd_out: i32, len: usize, _flags: u32) -> SysResult<us
         }
         return out_file.write(&buf[..n]);
     }
-    Err(Errno::EINVAL)
+    in_file.tee_to(out_file.as_ref(), len)
 }
 
 pub fn sys_vmsplice(fd: i32, iov_ptr: usize, nr_segs: usize, _flags: u32) -> SysResult<usize> {
@@ -1458,7 +1558,7 @@ pub fn sys_fchdir(fd: i32) -> SysResult<usize> {
         return Err(Errno::ENOTDIR);
     }
     let path = entry.path.ok_or(Errno::ENOENT)?;
-    *proc.cwd.lock() = path.clone();
+    *proc.cwd.lock() = String::from(&*path);
     if let Some(sched) = KernelServices::sched() {
         let _ = sched.set_current_cwd(&path);
     }
@@ -1859,11 +1959,19 @@ pub fn sys_memfd_create(name_ptr: usize, flags: u32) -> SysResult<usize> {
     {
         match aspace.memfd_create(&name, flags) {
             Ok(f) => f,
+            #[cfg(test)]
             Err(Errno::ENOSYS) => AbiMemFd::new(&name, flags),
             Err(e) => return Err(e),
         }
     } else {
-        AbiMemFd::new(&name, flags)
+        #[cfg(test)]
+        {
+            AbiMemFd::new(&name, flags)
+        }
+        #[cfg(not(test))]
+        {
+            return Err(Errno::ENOSYS);
+        }
     };
 
     let fd = current_process()
@@ -1878,10 +1986,14 @@ pub fn sys_eventfd2(initval: u64, flags: u32) -> SysResult<usize> {
     let file: Arc<dyn FileOps> = match KernelServices::vfs() {
         Some(vfs) => match vfs.create_eventfd(initval, flags) {
             Ok(f) => f,
+            #[cfg(test)]
             Err(Errno::ENOSYS) => AbiEventFd::new(initval, flags),
             Err(e) => return Err(e),
         },
+        #[cfg(test)]
         None => AbiEventFd::new(initval, flags),
+        #[cfg(not(test))]
+        None => return Err(Errno::ENOSYS),
     };
     let fd = current_process()
         .fd_table
@@ -1896,10 +2008,14 @@ pub fn sys_timerfd_create(clockid: i32, flags: u32) -> SysResult<usize> {
     let file: Arc<dyn FileOps> = match KernelServices::vfs() {
         Some(vfs) => match vfs.create_timerfd(clock, flags) {
             Ok(f) => f,
+            #[cfg(test)]
             Err(Errno::ENOSYS) => AbiTimerFd::new(clock, flags),
             Err(e) => return Err(e),
         },
+        #[cfg(test)]
         None => AbiTimerFd::new(clock, flags),
+        #[cfg(not(test))]
+        None => return Err(Errno::ENOSYS),
     };
     let fd = current_process()
         .fd_table
@@ -1919,17 +2035,26 @@ pub fn sys_timerfd_settime(
     if !new_spec.it_value.is_valid() || !new_spec.it_interval.is_valid() {
         return Err(Errno::EINVAL);
     }
-    let old_spec = if let Some(tfd) = file.as_any().downcast_ref::<AbiTimerFd>() {
-        tfd.settime(flags, &new_spec)?
-    } else {
-        let (old_int, old_val) = file.timerfd_settime(
-            flags as i32,
-            new_spec.it_interval.to_nanos(),
-            new_spec.it_value.to_nanos(),
-        )?;
-        ITimerSpec {
-            it_interval: Timespec::from_nanos(old_int),
-            it_value: Timespec::from_nanos(old_val),
+    #[cfg(test)]
+    let old_spec_opt = file
+        .as_any()
+        .downcast_ref::<AbiTimerFd>()
+        .map(|tfd| tfd.settime(flags, &new_spec))
+        .transpose()?;
+    #[cfg(not(test))]
+    let old_spec_opt: Option<ITimerSpec> = None;
+    let old_spec = match old_spec_opt {
+        Some(s) => s,
+        None => {
+            let (old_int, old_val) = file.timerfd_settime(
+                flags as i32,
+                new_spec.it_interval.to_nanos(),
+                new_spec.it_value.to_nanos(),
+            )?;
+            ITimerSpec {
+                it_interval: Timespec::from_nanos(old_int),
+                it_value: Timespec::from_nanos(old_val),
+            }
         }
     };
     if old_val_ptr != 0 {
@@ -1940,13 +2065,21 @@ pub fn sys_timerfd_settime(
 
 pub fn sys_timerfd_gettime(fd: i32, cur_val_ptr: usize) -> SysResult<usize> {
     let file = get_fd_file(fd)?;
-    let spec = if let Some(tfd) = file.as_any().downcast_ref::<AbiTimerFd>() {
-        tfd.gettime()
-    } else {
-        let (int_ns, rem_ns) = file.timerfd_gettime()?;
-        ITimerSpec {
-            it_interval: Timespec::from_nanos(int_ns),
-            it_value: Timespec::from_nanos(rem_ns),
+    #[cfg(test)]
+    let spec_opt = file
+        .as_any()
+        .downcast_ref::<AbiTimerFd>()
+        .map(|tfd| tfd.gettime());
+    #[cfg(not(test))]
+    let spec_opt: Option<ITimerSpec> = None;
+    let spec = match spec_opt {
+        Some(s) => s,
+        None => {
+            let (int_ns, rem_ns) = file.timerfd_gettime()?;
+            ITimerSpec {
+                it_interval: Timespec::from_nanos(int_ns),
+                it_value: Timespec::from_nanos(rem_ns),
+            }
         }
     };
     write_user_val(VirtAddr::new(cur_val_ptr as u64), &spec)?;

@@ -260,6 +260,13 @@ pub enum SyscallId {
     ClockNanosleep,
     ClockSettime,
     Nanosleep,
+    Getitimer,
+    Setitimer,
+    TimerCreate,
+    TimerSettime,
+    TimerGettime,
+    TimerGetoverrun,
+    TimerDelete,
     Gettimeofday,
     Settimeofday,
     Time,
@@ -379,6 +386,13 @@ const fn syscall_perf_bucket(id: SyscallId) -> r20_core::perf::SyscallBucket {
         | SyscallId::ClockNanosleep
         | SyscallId::ClockSettime
         | SyscallId::Nanosleep
+        | SyscallId::Getitimer
+        | SyscallId::Setitimer
+        | SyscallId::TimerCreate
+        | SyscallId::TimerSettime
+        | SyscallId::TimerGettime
+        | SyscallId::TimerGetoverrun
+        | SyscallId::TimerDelete
         | SyscallId::Gettimeofday
         | SyscallId::Time => SyscallBucket::ClockTime,
         SyscallId::Pipe2
@@ -790,7 +804,7 @@ pub fn dispatch_for_arch(arch: ArchKind, frame: &mut dyn TrapFrame) {
         SyscallId::Tkill => signal::sys_tkill(args[0] as i32, args[1] as u32),
         SyscallId::Tgkill => signal::sys_tgkill(args[0] as i32, args[1] as i32, args[2] as u32),
         SyscallId::Pause => signal::sys_pause(),
-        SyscallId::Alarm => Ok(0),
+        SyscallId::Alarm => sys::sys_alarm(args[0] as u32),
         SyscallId::RestartSyscall => Ok(0),
 
         // --- Network ---
@@ -853,6 +867,15 @@ pub fn dispatch_for_arch(arch: ArchKind, frame: &mut dyn TrapFrame) {
         }
         SyscallId::ClockSettime => sys::sys_clock_settime(args[0] as i32, args[1]),
         SyscallId::Nanosleep => sys::sys_nanosleep(args[0], args[1]),
+        SyscallId::Getitimer => sys::sys_getitimer(args[0] as i32, args[1]),
+        SyscallId::Setitimer => sys::sys_setitimer(args[0] as i32, args[1], args[2]),
+        SyscallId::TimerCreate => sys::sys_timer_create(args[0] as i32, args[1], args[2]),
+        SyscallId::TimerSettime => {
+            sys::sys_timer_settime(args[0] as i32, args[1] as u32, args[2], args[3])
+        }
+        SyscallId::TimerGettime => sys::sys_timer_gettime(args[0] as i32, args[1]),
+        SyscallId::TimerGetoverrun => sys::sys_timer_getoverrun(args[0] as i32),
+        SyscallId::TimerDelete => sys::sys_timer_delete(args[0] as i32),
         SyscallId::Gettimeofday => sys::sys_gettimeofday(args[0], args[1]),
         SyscallId::Settimeofday => Ok(0),
         SyscallId::Time => sys::sys_time(args[0]),

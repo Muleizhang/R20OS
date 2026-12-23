@@ -6,18 +6,21 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use r20_core::addr::VirtAddr;
 use r20_core::errno::{Errno, SysResult};
 use r20_core::hal::ArchKind;
+use r20_core::sched_iface::sig;
 use r20_core::services::KernelServices;
 use r20_core::time::{ClockId, Timespec, Timeval, NSEC_PER_SEC};
 
 use crate::process::{
-    current_clock_timespec, get_domainname, get_hostname, monotonic_now_ns, set_domainname,
-    set_hostname,
+    current_clock_timespec, current_process, current_tid, get_domainname, get_hostname,
+    monotonic_now_ns, register_armed_timer_pid, set_domainname, set_hostname,
+    unregister_armed_timer_pid, PosixTimer,
 };
 use crate::types::{
-    SysInfo, UtsName, LINUX_REBOOT_CMD_CAD_OFF, LINUX_REBOOT_CMD_CAD_ON, LINUX_REBOOT_CMD_HALT,
+    ITimerSpec, ITimerVal, SigEvent, SysInfo, UtsName, ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL,
+    LINUX_REBOOT_CMD_CAD_OFF, LINUX_REBOOT_CMD_CAD_ON, LINUX_REBOOT_CMD_HALT,
     LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_CMD_RESTART, LINUX_REBOOT_CMD_RESTART2,
     LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_MAGIC2A, LINUX_REBOOT_MAGIC2B,
-    LINUX_REBOOT_MAGIC2C, TIMER_ABSTIME,
+    LINUX_REBOOT_MAGIC2C, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD_ID, TIMER_ABSTIME,
 };
 use crate::usercopy::{copy_from_user, copy_to_user, read_user_val, write_user_val};
 
@@ -151,6 +154,283 @@ pub fn sys_time(tloc_ptr: usize) -> SysResult<usize> {
         write_user_val(VirtAddr::new(tloc_ptr as u64), &sec)?;
     }
     Ok(sec as usize)
+}
+
+// =============================================================================
+// POSIX Process Timers (`timer_*`) & Interval Timers (`getitimer`/`setitimer`/`alarm`)
+// =============================================================================
+
+#[inline]
+fn is_valid_timeval(tv: Timeval) -> bool {
+    tv.tv_sec >= 0 && tv.tv_usec >= 0 && tv.tv_usec < 1_000_000
+}
+
+#[inline]
+fn itimer_index(which: i32) -> SysResult<usize> {
+    match which {
+        ITIMER_REAL => Ok(0),
+        ITIMER_VIRTUAL => Ok(1),
+        ITIMER_PROF => Ok(2),
+        _ => Err(Errno::EINVAL),
+    }
+}
+
+pub fn sys_getitimer(which: i32, curr_val_ptr: usize) -> SysResult<usize> {
+    let idx = itimer_index(which)?;
+    let proc = current_process();
+    let now = monotonic_now_ns();
+    let val = {
+        let tm = proc.timers.lock();
+        let entry = tm.itimers[idx];
+        let rem_ns = if entry.deadline_ns != 0 {
+            entry.deadline_ns.saturating_sub(now)
+        } else {
+            0
+        };
+        ITimerVal {
+            it_interval: Timeval::from_nanos(entry.interval_ns),
+            it_value: Timeval::from_nanos(rem_ns),
+        }
+    };
+    write_user_val(VirtAddr::new(curr_val_ptr as u64), &val)?;
+    Ok(0)
+}
+
+pub fn sys_setitimer(which: i32, new_val_ptr: usize, old_val_ptr: usize) -> SysResult<usize> {
+    let idx = itimer_index(which)?;
+    let new_val: ITimerVal = read_user_val(VirtAddr::new(new_val_ptr as u64))?;
+    if !is_valid_timeval(new_val.it_value) || !is_valid_timeval(new_val.it_interval) {
+        return Err(Errno::EINVAL);
+    }
+    let proc = current_process();
+    let now = monotonic_now_ns();
+    let (old_val, became_armed, became_empty) = {
+        let mut tm = proc.timers.lock();
+        let prev = tm.itimers[idx];
+        let prev_rem = if prev.deadline_ns != 0 {
+            prev.deadline_ns.saturating_sub(now)
+        } else {
+            0
+        };
+        let old = ITimerVal {
+            it_interval: Timeval::from_nanos(prev.interval_ns),
+            it_value: Timeval::from_nanos(prev_rem),
+        };
+        let val_ns = new_val.it_value.to_nanos();
+        let int_ns = new_val.it_interval.to_nanos();
+        if val_ns == 0 {
+            tm.itimers[idx].deadline_ns = 0;
+            tm.itimers[idx].interval_ns = 0;
+        } else {
+            tm.itimers[idx].deadline_ns = now.saturating_add(val_ns).max(1);
+            tm.itimers[idx].interval_ns = int_ns;
+        }
+        let (a, e) = tm.sync_armed_state();
+        (old, a, e)
+    };
+    if became_armed {
+        register_armed_timer_pid(proc.pid);
+    } else if became_empty {
+        unregister_armed_timer_pid(proc.pid);
+    }
+    if old_val_ptr != 0 {
+        write_user_val(VirtAddr::new(old_val_ptr as u64), &old_val)?;
+    }
+    Ok(0)
+}
+
+pub fn sys_alarm(seconds: u32) -> SysResult<usize> {
+    let proc = current_process();
+    let now = monotonic_now_ns();
+    let (prev_sec, became_armed, became_empty) = {
+        let mut tm = proc.timers.lock();
+        let prev = tm.itimers[0];
+        let prev_sec = if prev.deadline_ns != 0 {
+            let rem_ns = prev.deadline_ns.saturating_sub(now);
+            let secs = (rem_ns + NSEC_PER_SEC - 1) / NSEC_PER_SEC;
+            secs.max(1) as usize
+        } else {
+            0
+        };
+        if seconds == 0 {
+            tm.itimers[0].deadline_ns = 0;
+            tm.itimers[0].interval_ns = 0;
+        } else {
+            let delay_ns = (seconds as u64).saturating_mul(NSEC_PER_SEC);
+            tm.itimers[0].deadline_ns = now.saturating_add(delay_ns).max(1);
+            tm.itimers[0].interval_ns = 0;
+        }
+        let (a, e) = tm.sync_armed_state();
+        (prev_sec, a, e)
+    };
+    if became_armed {
+        register_armed_timer_pid(proc.pid);
+    } else if became_empty {
+        unregister_armed_timer_pid(proc.pid);
+    }
+    Ok(prev_sec)
+}
+
+pub fn sys_timer_create(clockid: i32, sevp_ptr: usize, timerid_ptr: usize) -> SysResult<usize> {
+    let clock = ClockId::from_i32(clockid).ok_or(Errno::EINVAL)?;
+    if timerid_ptr == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let (notify, signo, target_tid) = if sevp_ptr != 0 {
+        let sev: SigEvent = read_user_val(VirtAddr::new(sevp_ptr as u64))?;
+        match sev.sigev_notify {
+            SIGEV_NONE => (SIGEV_NONE, 0, 0),
+            SIGEV_SIGNAL => {
+                if sev.sigev_signo <= 0 || (sev.sigev_signo as u32) > sig::NSIG {
+                    return Err(Errno::EINVAL);
+                }
+                (SIGEV_SIGNAL, sev.sigev_signo as u32, 0)
+            }
+            n if n == SIGEV_THREAD_ID || n == (SIGEV_SIGNAL | SIGEV_THREAD_ID) => {
+                if sev.sigev_signo <= 0 || (sev.sigev_signo as u32) > sig::NSIG {
+                    return Err(Errno::EINVAL);
+                }
+                let tid = if sev.sigev_notify_thread_id > 0 {
+                    sev.sigev_notify_thread_id
+                } else {
+                    current_tid()
+                };
+                (SIGEV_SIGNAL | SIGEV_THREAD_ID, sev.sigev_signo as u32, tid)
+            }
+            _ => return Err(Errno::EINVAL),
+        }
+    } else {
+        (SIGEV_SIGNAL, sig::SIGALRM, 0)
+    };
+
+    let proc = current_process();
+    let timer_id = {
+        let mut tm = proc.timers.lock();
+        let mut id = tm.next_id;
+        while tm.posix.contains_key(&id) {
+            id = id.wrapping_add(1) & 0x7fff_ffff;
+        }
+        tm.next_id = id.wrapping_add(1) & 0x7fff_ffff;
+        tm.posix.insert(
+            id,
+            PosixTimer {
+                clock,
+                notify,
+                signo,
+                target_tid,
+                deadline_ns: 0,
+                interval_ns: 0,
+                overrun: 0,
+            },
+        );
+        id
+    };
+    if let Err(e) = write_user_val(VirtAddr::new(timerid_ptr as u64), &timer_id) {
+        proc.timers.lock().posix.remove(&timer_id);
+        return Err(e);
+    }
+    Ok(0)
+}
+
+pub fn sys_timer_settime(
+    timer_id: i32,
+    flags: u32,
+    new_val_ptr: usize,
+    old_val_ptr: usize,
+) -> SysResult<usize> {
+    if (flags & !TIMER_ABSTIME) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let new_spec: ITimerSpec = read_user_val(VirtAddr::new(new_val_ptr as u64))?;
+    if !new_spec.it_value.is_valid() || !new_spec.it_interval.is_valid() {
+        return Err(Errno::EINVAL);
+    }
+    let proc = current_process();
+    let now_mono = monotonic_now_ns();
+    let (old_spec, became_armed, became_empty) = {
+        let mut tm = proc.timers.lock();
+        let timer = tm.posix.get_mut(&timer_id).ok_or(Errno::EINVAL)?;
+        let prev_rem = if timer.deadline_ns != 0 {
+            timer.deadline_ns.saturating_sub(now_mono)
+        } else {
+            0
+        };
+        let old = ITimerSpec {
+            it_interval: Timespec::from_nanos(timer.interval_ns),
+            it_value: Timespec::from_nanos(prev_rem),
+        };
+        let val_ns = new_spec.it_value.to_nanos();
+        let int_ns = new_spec.it_interval.to_nanos();
+        if val_ns == 0 {
+            timer.deadline_ns = 0;
+            timer.interval_ns = 0;
+            timer.overrun = 0;
+        } else {
+            let delay_ns = if (flags & TIMER_ABSTIME) != 0 {
+                let now_clock = current_clock_timespec(timer.clock).to_nanos();
+                val_ns.saturating_sub(now_clock)
+            } else {
+                val_ns
+            };
+            timer.deadline_ns = now_mono.saturating_add(delay_ns).max(1);
+            timer.interval_ns = int_ns;
+            timer.overrun = 0;
+        }
+        let (a, e) = tm.sync_armed_state();
+        (old, a, e)
+    };
+    if became_armed {
+        register_armed_timer_pid(proc.pid);
+    } else if became_empty {
+        unregister_armed_timer_pid(proc.pid);
+    }
+    if old_val_ptr != 0 {
+        write_user_val(VirtAddr::new(old_val_ptr as u64), &old_spec)?;
+    }
+    Ok(0)
+}
+
+pub fn sys_timer_gettime(timer_id: i32, curr_val_ptr: usize) -> SysResult<usize> {
+    let proc = current_process();
+    let now_mono = monotonic_now_ns();
+    let spec = {
+        let tm = proc.timers.lock();
+        let timer = tm.posix.get(&timer_id).ok_or(Errno::EINVAL)?;
+        let rem_ns = if timer.deadline_ns != 0 {
+            timer.deadline_ns.saturating_sub(now_mono)
+        } else {
+            0
+        };
+        ITimerSpec {
+            it_interval: Timespec::from_nanos(timer.interval_ns),
+            it_value: Timespec::from_nanos(rem_ns),
+        }
+    };
+    write_user_val(VirtAddr::new(curr_val_ptr as u64), &spec)?;
+    Ok(0)
+}
+
+pub fn sys_timer_getoverrun(timer_id: i32) -> SysResult<usize> {
+    let proc = current_process();
+    let tm = proc.timers.lock();
+    let timer = tm.posix.get(&timer_id).ok_or(Errno::EINVAL)?;
+    Ok(timer.overrun.max(0) as usize)
+}
+
+pub fn sys_timer_delete(timer_id: i32) -> SysResult<usize> {
+    let proc = current_process();
+    let became_empty = {
+        let mut tm = proc.timers.lock();
+        if tm.posix.remove(&timer_id).is_none() {
+            return Err(Errno::EINVAL);
+        }
+        let (_, empty) = tm.sync_armed_state();
+        empty
+    };
+    if became_empty {
+        unregister_armed_timer_pid(proc.pid);
+    }
+    Ok(0)
 }
 
 // =============================================================================

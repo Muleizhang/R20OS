@@ -163,14 +163,14 @@ pub fn sys_execve(
     let loaded = crate::elf_loader::exec_from_vfs(arch, &base, &path, &argv, &envp)?;
     let full_exec_path = normalize_path(&base, &path);
     proc.on_execve_with_args(&full_exec_path, &argv);
+    if !loaded.resolved_exe.is_empty() {
+        *proc.exe_path.lock() = loaded.resolved_exe;
+    }
     if let Some(sched) = KernelServices::sched() {
         sched.on_execve(&full_exec_path);
     }
 
-    frame.set_ip(loaded.entry.as_usize());
-    frame.set_sp(loaded.sp.as_usize());
-    frame.set_ret(0);
-    frame.set_tls(loaded.tls_base);
+    frame.reset_for_exec(loaded.entry.as_usize(), loaded.sp.as_usize(), loaded.tls_base);
     if let Some(hal) = KernelServices::hal() {
         hal.set_user_tls(loaded.tls_base);
         hal.set_user_gs_base(0);
@@ -679,11 +679,25 @@ pub fn sys_prctl(
             let b = name.as_bytes();
             let n = b.len().min(15);
             buf[..n].copy_from_slice(&b[..n]);
-            *proc.comm.lock() = buf;
+            let tid = current_tid();
+            if tid == proc.pid {
+                *proc.comm.lock() = buf;
+            } else {
+                proc.thread_comms.lock().insert(tid, buf);
+            }
             Ok(0)
         }
         PR_GET_NAME => {
-            let comm = *proc.comm.lock();
+            let tid = current_tid();
+            let comm = if tid != proc.pid {
+                proc.thread_comms
+                    .lock()
+                    .get(&tid)
+                    .copied()
+                    .unwrap_or_else(|| *proc.comm.lock())
+            } else {
+                *proc.comm.lock()
+            };
             copy_to_user(VirtAddr::new(arg2 as u64), &comm)?;
             Ok(0)
         }

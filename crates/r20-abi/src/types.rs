@@ -309,8 +309,15 @@ pub const LOCK_EX: i32 = 2;
 pub const LOCK_NB: i32 = 4;
 pub const LOCK_UN: i32 = 8;
 
-// Timer flags
+// Timer flags & constants
 pub const TIMER_ABSTIME: u32 = 1;
+pub const ITIMER_REAL: i32 = 0;
+pub const ITIMER_VIRTUAL: i32 = 1;
+pub const ITIMER_PROF: i32 = 2;
+pub const SIGEV_SIGNAL: i32 = 0;
+pub const SIGEV_NONE: i32 = 1;
+pub const SIGEV_THREAD: i32 = 2;
+pub const SIGEV_THREAD_ID: i32 = 4;
 
 // renameat2 flags
 pub const RENAME_NOREPLACE: u32 = 1 << 0;
@@ -637,6 +644,37 @@ pub struct ITimerSpec {
 
 const _: () = assert!(size_of::<ITimerSpec>() == 32);
 unsafe impl Pod for ITimerSpec {}
+
+/// Linux `struct itimerval` (32 bytes, for `getitimer`/`setitimer`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ITimerVal {
+    pub it_interval: r20_core::time::Timeval,
+    pub it_value: r20_core::time::Timeval,
+}
+
+const _: () = assert!(size_of::<ITimerVal>() == 32);
+unsafe impl Pod for ITimerVal {}
+
+/// Linux 64-bit `struct sigevent` (64 bytes, for `timer_create`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SigEvent {
+    pub sigev_value: u64,
+    pub sigev_signo: i32,
+    pub sigev_notify: i32,
+    pub sigev_notify_thread_id: i32,
+    pub _pad: [u32; 11],
+}
+
+impl Default for SigEvent {
+    fn default() -> Self {
+        pod_zeroed()
+    }
+}
+
+const _: () = assert!(size_of::<SigEvent>() == 64);
+unsafe impl Pod for SigEvent {}
 
 // =============================================================================
 // Process / Signal / System Structs

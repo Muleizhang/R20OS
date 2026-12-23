@@ -14,7 +14,7 @@ use r20_core::addr::VirtAddr;
 use r20_core::errno::{Errno, SysResult};
 use r20_core::hal::TrapRegs;
 use r20_core::net_iface::SocketOps;
-use r20_core::sched_iface::{CloneFlags, Pid, SignalSet, Tid};
+use r20_core::sched_iface::{sig, CloneFlags, Pid, SignalSet, Tid};
 use r20_core::services::{KernelServices, ProcInfo};
 use r20_core::sync::{CachePadded, LockRank, PollEvents, SpinLock, WaitQueue, WaitToken};
 use r20_core::time::{ClockId, Timespec, NSEC_PER_SEC};
@@ -1231,6 +1231,220 @@ pub fn default_rlimits() -> [RLimit; RLIM_NLIMITS] {
     r
 }
 
+/// Per-process POSIX `timer_create(2)` timer entry.
+#[derive(Copy, Clone, Debug)]
+pub struct PosixTimer {
+    pub clock: ClockId,
+    pub notify: i32,
+    pub signo: u32,
+    pub target_tid: Tid,
+    /// Monotonic deadline in nanoseconds (`0` = disarmed).
+    pub deadline_ns: u64,
+    /// Periodic reload interval in nanoseconds (`0` = one-shot).
+    pub interval_ns: u64,
+    pub overrun: i32,
+}
+
+/// Per-process BSD/POSIX interval timer entry (`ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ItimerEntry {
+    /// Monotonic deadline in nanoseconds (`0` = disarmed).
+    pub deadline_ns: u64,
+    /// Periodic reload interval in nanoseconds (`0` = one-shot).
+    pub interval_ns: u64,
+}
+
+/// Container for all POSIX process timers and interval timers owned by a process.
+#[derive(Default)]
+pub struct ProcessTimers {
+    pub next_id: i32,
+    pub posix: BTreeMap<i32, PosixTimer>,
+    pub itimers: [ItimerEntry; 3],
+    pub armed_count: usize,
+}
+
+impl ProcessTimers {
+    /// Recompute `self.armed_count`, update global `ACTIVE_TIMERS_COUNT`, and return
+    /// `(became_armed, became_empty)` so the caller can update `ARMED_TIMER_PIDS` lock-free.
+    pub fn sync_armed_state(&mut self) -> (bool, bool) {
+        let prev = self.armed_count;
+        let mut now_armed = 0usize;
+        for t in self.posix.values() {
+            if t.deadline_ns != 0 {
+                now_armed += 1;
+            }
+        }
+        for it in &self.itimers {
+            if it.deadline_ns != 0 {
+                now_armed += 1;
+            }
+        }
+        self.armed_count = now_armed;
+        if now_armed > prev {
+            ACTIVE_TIMERS_COUNT.fetch_add(now_armed - prev, Ordering::Release);
+        } else if prev > now_armed {
+            ACTIVE_TIMERS_COUNT.fetch_sub(prev - now_armed, Ordering::AcqRel);
+        }
+        (prev == 0 && now_armed > 0, prev > 0 && now_armed == 0)
+    }
+
+    /// Disarm and clear all timers (on `execve` or process exit). Returns `true` if any were armed.
+    pub fn clear_all(&mut self) -> bool {
+        let prev = self.armed_count;
+        self.posix.clear();
+        self.itimers = [ItimerEntry::default(); 3];
+        self.next_id = 0;
+        self.armed_count = 0;
+        if prev > 0 {
+            ACTIVE_TIMERS_COUNT.fetch_sub(prev, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Global lock-free count of armed POSIX/interval timers across all processes.
+static ACTIVE_TIMERS_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// PIDs that currently have at least one armed POSIX or interval timer.
+static ARMED_TIMER_PIDS: SpinLock<Vec<Pid>> = SpinLock::with_rank(Vec::new(), LockRank::File);
+
+/// Fast 0-lock check for `on_user_return` whether any process has an armed POSIX/interval timer.
+#[inline]
+pub fn has_active_timers() -> bool {
+    ACTIVE_TIMERS_COUNT.load(Ordering::Relaxed) != 0
+}
+
+pub fn register_armed_timer_pid(pid: Pid) {
+    let mut pids = ARMED_TIMER_PIDS.lock();
+    if !pids.contains(&pid) {
+        pids.push(pid);
+    }
+}
+
+pub fn unregister_armed_timer_pid(pid: Pid) {
+    let mut pids = ARMED_TIMER_PIDS.lock();
+    pids.retain(|&p| p != pid);
+}
+
+/// Check all processes with armed POSIX timers / itimers and deliver signals for any expired ones.
+/// Strictly releases every process/timer lock before invoking `sched.send_signal*`.
+pub fn check_expired_timers() {
+    if ACTIVE_TIMERS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let pids: Vec<Pid> = {
+        let list = ARMED_TIMER_PIDS.lock();
+        if list.is_empty() {
+            return;
+        }
+        list.clone()
+    };
+    let now = monotonic_now_ns();
+    let mut pending_sigs: Vec<(Pid, Tid, u32)> = Vec::new();
+    let mut empty_pids: Vec<Pid> = Vec::new();
+
+    for pid in pids {
+        let Some(ctx) = shard_get(&proc_shard(pid).lock(), pid) else {
+            empty_pids.push(pid);
+            continue;
+        };
+        let became_empty = {
+            let mut tm = ctx.timers.lock();
+            for t in tm.posix.values_mut() {
+                if t.deadline_ns != 0 && now >= t.deadline_ns {
+                    let mut fires = 1u64;
+                    if t.interval_ns > 0 {
+                        let extra = (now - t.deadline_ns) / t.interval_ns;
+                        fires = fires.saturating_add(extra);
+                        t.deadline_ns = t
+                            .deadline_ns
+                            .saturating_add(fires.saturating_mul(t.interval_ns));
+                    } else {
+                        t.deadline_ns = 0;
+                    }
+                    t.overrun = (fires.saturating_sub(1)).min(i32::MAX as u64) as i32;
+                    if t.notify != crate::types::SIGEV_NONE && t.signo != 0 {
+                        let target_tid = if (t.notify & crate::types::SIGEV_THREAD_ID) != 0 {
+                            t.target_tid
+                        } else {
+                            0
+                        };
+                        pending_sigs.push((pid, target_tid, t.signo));
+                    }
+                }
+            }
+            const ITIMER_SIGS: [u32; 3] = [sig::SIGALRM, sig::SIGVTALRM, sig::SIGPROF];
+            for (idx, it) in tm.itimers.iter_mut().enumerate() {
+                if it.deadline_ns != 0 && now >= it.deadline_ns {
+                    if it.interval_ns > 0 {
+                        let steps = ((now - it.deadline_ns) / it.interval_ns).saturating_add(1);
+                        it.deadline_ns = it
+                            .deadline_ns
+                            .saturating_add(steps.saturating_mul(it.interval_ns));
+                    } else {
+                        it.deadline_ns = 0;
+                    }
+                    pending_sigs.push((pid, 0, ITIMER_SIGS[idx]));
+                }
+            }
+            let (_, empty) = tm.sync_armed_state();
+            empty
+        };
+        if became_empty {
+            empty_pids.push(pid);
+        }
+    }
+
+    if !empty_pids.is_empty() {
+        let mut list = ARMED_TIMER_PIDS.lock();
+        list.retain(|p| !empty_pids.contains(p));
+    }
+
+    if !pending_sigs.is_empty() {
+        if let Some(sched) = KernelServices::sched() {
+            for (pid, tid, signo) in pending_sigs {
+                if tid > 0 {
+                    let _ = sched.send_signal_tid(tid, signo);
+                } else {
+                    let _ = sched.send_signal(pid, signo);
+                }
+            }
+        }
+    }
+}
+
+/// Global lock-free count of threads holding a saved pre-`rt_sigsuspend` signal mask.
+static SAVED_SIGSUSPEND_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Fast 0-lock check for `on_user_return` whether any thread has a saved `rt_sigsuspend` mask.
+#[inline]
+pub fn has_saved_sigsuspend_masks() -> bool {
+    SAVED_SIGSUSPEND_COUNT.load(Ordering::Relaxed) != 0
+}
+
+/// Record `old_mask` to be restored by `on_user_return` (or `rt_sigreturn` after handler run).
+pub fn set_saved_sigsuspend_mask(pid: Pid, tid: Tid, old_mask: SignalSet) {
+    let ctx = process_for_pid(pid);
+    let mut map = ctx.saved_sigsuspend_masks.lock();
+    if map.insert(tid, old_mask).is_none() {
+        SAVED_SIGSUSPEND_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Take and clear a thread's saved pre-`rt_sigsuspend` signal mask (if any).
+pub fn take_saved_sigsuspend_mask(pid: Pid, tid: Tid) -> Option<SignalSet> {
+    if SAVED_SIGSUSPEND_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let ctx = shard_get(&proc_shard(pid).lock(), pid)?;
+    let removed = ctx.saved_sigsuspend_masks.lock().remove(&tid);
+    if removed.is_some() {
+        SAVED_SIGSUSPEND_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+    removed
+}
+
 /// Per-process Linux ABI metadata shared across threads of the same process (PID).
 pub struct ProcessContext {
     pub pid: Pid,
@@ -1242,6 +1456,8 @@ pub struct ProcessContext {
     pub capabilities: SpinLock<[CapUserData; 2]>,
     pub rlimits: SpinLock<[RLimit; RLIM_NLIMITS]>,
     pub comm: SpinLock<[u8; 16]>,
+    /// Per-thread names set via `prctl(PR_SET_NAME)` by non-leader threads (`tid != pid`).
+    pub thread_comms: SpinLock<BTreeMap<Tid, [u8; 16]>>,
     pub exe_path: SpinLock<String>,
     pub cmdline: SpinLock<Vec<u8>>,
     pub pdeathsig: AtomicU32,
@@ -1253,12 +1469,16 @@ pub struct ProcessContext {
     pub affinities: SpinLock<BTreeMap<Tid, u64>>,
     pub sched_params: SpinLock<BTreeMap<Tid, (u32, i32)>>,
     pub saved_sigframes: SpinLock<BTreeMap<Tid, Vec<SavedSigFrame>>>,
+    /// Per-thread pre-`rt_sigsuspend` masks (`TIF_RESTORE_SIGMASK` semantics).
+    pub saved_sigsuspend_masks: SpinLock<BTreeMap<Tid, SignalSet>>,
     /// Fallback brk pointer used only when no `AddressSpaceOps` is attached.
     pub fallback_brk: AtomicU64,
     /// Seals tracked for external `FileOps` memfds whose `ioctl` does not implement seal commands.
     pub external_seals: SpinLock<BTreeMap<u64, u32>>,
     /// Per-thread x86_64 FS/GS base mirror for `arch_prctl(ARCH_GET_FS / ARCH_GET_GS)`.
     pub thread_tls: SpinLock<BTreeMap<Tid, (usize, usize)>>,
+    /// Per-process POSIX timers (`timer_create`) and interval timers (`setitimer`/`alarm`).
+    pub timers: SpinLock<ProcessTimers>,
 }
 
 impl ProcessContext {
@@ -1278,6 +1498,7 @@ impl ProcessContext {
             ),
             rlimits: SpinLock::with_rank(default_rlimits(), LockRank::File),
             comm: SpinLock::with_rank(comm, LockRank::File),
+            thread_comms: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
             exe_path: SpinLock::with_rank(String::from("/init"), LockRank::File),
             cmdline: SpinLock::with_rank(b"/init\0".to_vec(), LockRank::File),
             pdeathsig: AtomicU32::new(0),
@@ -1289,9 +1510,11 @@ impl ProcessContext {
             affinities: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
             sched_params: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
             saved_sigframes: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
+            saved_sigsuspend_masks: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
             fallback_brk: AtomicU64::new(0x0000_0000_1000_0000),
             external_seals: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
             thread_tls: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
+            timers: SpinLock::with_rank(ProcessTimers::default(), LockRank::File),
         })
     }
 
@@ -1325,6 +1548,7 @@ impl ProcessContext {
             capabilities: SpinLock::with_rank(capabilities, LockRank::File),
             rlimits: SpinLock::with_rank(rlimits, LockRank::File),
             comm: SpinLock::with_rank(comm, LockRank::File),
+            thread_comms: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
             exe_path: SpinLock::with_rank(exe_path, LockRank::File),
             cmdline: SpinLock::with_rank(cmdline, LockRank::File),
             pdeathsig: AtomicU32::new(0),
@@ -1336,9 +1560,11 @@ impl ProcessContext {
             affinities: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
             sched_params: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
             saved_sigframes: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
+            saved_sigsuspend_masks: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
             fallback_brk: AtomicU64::new(parent.fallback_brk.load(Ordering::Relaxed)),
             external_seals: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
             thread_tls: SpinLock::with_rank(BTreeMap::new(), LockRank::File),
+            timers: SpinLock::with_rank(ProcessTimers::default(), LockRank::File),
         })
     }
 
@@ -1351,6 +1577,18 @@ impl ProcessContext {
         self.sigaltstacks.lock().clear();
         self.robust_lists.lock().clear();
         self.saved_sigframes.lock().clear();
+        self.thread_comms.lock().clear();
+        {
+            let mut sm = self.saved_sigsuspend_masks.lock();
+            if !sm.is_empty() {
+                SAVED_SIGSUSPEND_COUNT.fetch_sub(sm.len(), Ordering::AcqRel);
+                sm.clear();
+            }
+        }
+        let had_timers = self.timers.lock().clear_all();
+        if had_timers {
+            unregister_armed_timer_pid(self.pid);
+        }
         // Linux `execve(2)` clears `PR_SET_PDEATHSIG` on exec (and resets creds-dependent state).
         self.pdeathsig.store(0, Ordering::Release);
         let base = exec_path.rsplit('/').next().unwrap_or(exec_path);
@@ -1746,6 +1984,10 @@ pub fn cleanup_thread(pid: Pid, tid: Tid) {
         proc.sigaltstacks.lock().remove(&tid);
         proc.robust_lists.lock().remove(&tid);
         proc.saved_sigframes.lock().remove(&tid);
+        proc.thread_comms.lock().remove(&tid);
+        if proc.saved_sigsuspend_masks.lock().remove(&tid).is_some() {
+            SAVED_SIGSUSPEND_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
         proc.thread_tls.lock().remove(&tid);
         proc.affinities.lock().remove(&tid);
         proc.sched_params.lock().remove(&tid);
@@ -1800,6 +2042,17 @@ pub fn unregister_process(pid: Pid) {
             None
         }
     };
+    if let Some((_, ref ctx)) = removed {
+        let had_timers = ctx.timers.lock().clear_all();
+        if had_timers {
+            unregister_armed_timer_pid(pid);
+        }
+        let mut sm = ctx.saved_sigsuspend_masks.lock();
+        if !sm.is_empty() {
+            SAVED_SIGSUSPEND_COUNT.fetch_sub(sm.len(), Ordering::AcqRel);
+            sm.clear();
+        }
+    }
     drop(removed);
 }
 

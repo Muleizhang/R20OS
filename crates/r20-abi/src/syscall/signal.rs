@@ -171,7 +171,11 @@ pub fn sys_rt_sigsuspend(mask_ptr: usize, sigsetsize: usize) -> SysResult<usize>
             Err(_) => break,
         }
     }
-    let _ = sched.sigprocmask(SIG_SETMASK, Some(old_mask));
+    // Defer restoring `old_mask` until `on_user_return` (`TIF_RESTORE_SIGMASK` semantics) so
+    // the signal that woke `rt_sigsuspend` is delivered under `active_mask` and its signal
+    // frame restores `old_mask` upon `rt_sigreturn`.
+    let proc = current_process();
+    crate::process::set_saved_sigsuspend_mask(proc.pid, current_tid(), old_mask);
     Err(Errno::EINTR)
 }
 

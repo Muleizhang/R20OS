@@ -683,16 +683,30 @@ impl PageTableOps for Sv39PageTable {
         let l1_pa = self.ensure_l1(va)?;
         let i1 = vpn1(va.as_u64());
         let existing = unsafe { self.table_slice(l1_pa)[i1] };
+        let mut reclaim_l0: Option<PhysAddr> = None;
         if pte_is_branch(existing) {
-            // Cannot overwrite an active L0 subtree without unmapping its 4 KiB pages first.
-            return Err(Errno::EEXIST);
+            // Reclaim an empty leftover L0 table (e.g. after `unmap_4k` / `mremap`),
+            // while rejecting active 4 KiB mappings with `EEXIST`.
+            let l0_pa = pte_to_pa(existing);
+            let has_live = unsafe { self.table_slice(l0_pa) }.iter().any(|&e| e != 0);
+            if has_live {
+                return Err(Errno::EEXIST);
+            }
+            reclaim_l0 = Some(l0_pa);
         }
         let pte = pa_to_pte_ppn(pa) | encode_leaf_flags(flags | PageFlags::HUGE);
         unsafe {
             self.table_slice_mut(l1_pa)[i1] = pte;
         }
         fence(Ordering::Release);
-        sfence_vma_va(va);
+        if let Some(l0_pa) = reclaim_l0 {
+            sfence_vma_all();
+            if let Some(pos) = self.owned_frames.iter().position(|f| f.pa() == l0_pa) {
+                self.owned_frames.swap_remove(pos);
+            }
+        } else {
+            sfence_vma_va(va);
+        }
         Ok(())
     }
 

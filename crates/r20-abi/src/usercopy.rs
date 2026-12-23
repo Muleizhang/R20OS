@@ -25,8 +25,9 @@ pub const MAX_EXEC_ARGS: usize = 512;
 pub const MAX_ARG_STR_LEN: usize = 4096;
 /// Maximum `iovec` array entries (`UIO_MAXIOV`).
 pub const UIO_MAXIOV: usize = 1024;
-/// Maximum single kernel bounce buffer size (16 MiB) to prevent OOM DoS from userspace.
-pub const MAX_USER_RW_LEN: usize = 16 * 1024 * 1024;
+/// Maximum single kernel bounce buffer size (1 MiB) — strictly below Buddy `MAX_ORDER` (4 MiB)
+/// so large userspace `read`/`write` requests (e.g. `apt` cache I/O) never panic kernel alloc.
+pub const MAX_USER_RW_LEN: usize = 1024 * 1024;
 
 /// Return the active architecture (from registered HAL or compile-time target).
 #[inline]

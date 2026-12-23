@@ -53,6 +53,47 @@ pub struct ResolvedPath {
     pub mount_id: u64,
 }
 
+/// File description for `O_PATH` opens (symlinks, directories, or files).
+/// Supports `fstat`, `readlinkat(fd, "")`, `openat(fd, ...)`, `fcntl(F_GETFL)`, and `close`,
+/// while rejecting data I/O (`read`/`write`/`readdir`) with `EBADF` per Linux `open(2)`.
+pub(crate) struct OPathFile {
+    pub(crate) inode: Arc<dyn InodeOps>,
+    pub(crate) flags: OpenFlags,
+}
+
+impl FileOps for OPathFile {
+    fn read(&self, _buf: &mut [u8]) -> SysResult<usize> {
+        Err(Errno::EBADF)
+    }
+    fn write(&self, _buf: &[u8]) -> SysResult<usize> {
+        Err(Errno::EBADF)
+    }
+    fn pread(&self, _offset: u64, _buf: &mut [u8]) -> SysResult<usize> {
+        Err(Errno::EBADF)
+    }
+    fn pwrite(&self, _offset: u64, _buf: &[u8]) -> SysResult<usize> {
+        Err(Errno::EBADF)
+    }
+    fn readdir(&self) -> SysResult<Vec<r20_core::vfs_iface::Dirent>> {
+        Err(Errno::EBADF)
+    }
+    fn readlink(&self) -> SysResult<String> {
+        self.inode.readlink()
+    }
+    fn stat(&self) -> SysResult<KStat> {
+        self.inode.stat()
+    }
+    fn flags(&self) -> OpenFlags {
+        self.flags
+    }
+    fn set_flags(&self, _flags: OpenFlags) -> SysResult<()> {
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
 /// Core VFS instance coordinating mount tree, dcache, root tmpfs, pseudo filesystems, and
 /// on-disk ext4/FAT32 mounts.
 pub struct Vfs {
@@ -636,8 +677,22 @@ impl Vfs {
                         comp.parse::<i32>(),
                     ) {
                         if let Some(file) = KernelServices::get_proc_fd_file(pid, fd) {
-                            canonical_parts.push(comp);
-                            cur_mount_id = next_mid;
+                            let target = child.readlink().unwrap_or_default();
+                            if target.starts_with('/') {
+                                canonical_parts = target
+                                    .split('/')
+                                    .filter(|c| !c.is_empty())
+                                    .map(String::from)
+                                    .collect();
+                                cur_mount_id = self
+                                    .mounts
+                                    .resolve_mount(&target)
+                                    .map(|(m, _)| m.id)
+                                    .unwrap_or(next_mid);
+                            } else {
+                                canonical_parts.push(comp);
+                                cur_mount_id = next_mid;
+                            }
                             cur_inode = Arc::new(ProcFdTargetInode {
                                 ino: child.ino(),
                                 file,
@@ -786,33 +841,50 @@ impl Vfs {
         uid: u32,
         gid: u32,
     ) -> SysResult<Arc<dyn FileOps>> {
-        let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
-        let want_creat = flags.contains(OpenFlags::O_CREAT);
-        let want_excl = flags.contains(OpenFlags::O_EXCL);
+        Ok(self.open_as_with_path(cwd, path, flags, mode, uid, gid)?.0)
+    }
 
-        let resolved_res = match self.resolve_inode_fast(cwd, path, follow, uid, gid) {
-            Some(res) => res.map(|(_, n)| n),
-            None => self
-                .resolve_path(cwd, path, follow, uid, gid)
-                .map(|r| r.inode),
-        };
-        let inode = match resolved_res {
+    /// Open a path with explicit credentials `(uid, gid)`, also returning the canonical resolved
+    /// path when full path resolution expanded symlinks or `..`.
+    pub fn open_as_with_path(
+        &self,
+        cwd: &str,
+        path: &str,
+        flags: OpenFlags,
+        mode: FileMode,
+        uid: u32,
+        gid: u32,
+    ) -> SysResult<(Arc<dyn FileOps>, Option<String>)> {
+        let is_opath = flags.contains(OpenFlags::O_PATH);
+        let follow = !flags.contains(OpenFlags::O_NOFOLLOW);
+        let want_creat = !is_opath && flags.contains(OpenFlags::O_CREAT);
+        let want_excl = !is_opath && flags.contains(OpenFlags::O_EXCL);
+
+        let (resolved_res, canonical_opt): (SysResult<Arc<dyn InodeOps>>, Option<String>) =
+            match self.resolve_inode_fast(cwd, path, follow, uid, gid) {
+                Some(res) => (res.map(|(_, n)| n), None),
+                None => match self.resolve_path(cwd, path, follow, uid, gid) {
+                    Ok(r) => (Ok(r.inode), Some(r.canonical_path)),
+                    Err(e) => (Err(e), None),
+                },
+            };
+        let (inode, canon_out) = match resolved_res {
             Ok(node) => {
                 if want_creat && want_excl {
                     return Err(Errno::EEXIST);
                 }
                 let st = node.stat()?;
                 let fmode = FileMode::new(st.st_mode);
-                if flags.contains(OpenFlags::O_NOFOLLOW) && fmode.is_symlink() {
+                if flags.contains(OpenFlags::O_NOFOLLOW) && fmode.is_symlink() && !is_opath {
                     return Err(Errno::ELOOP);
                 }
                 if flags.contains(OpenFlags::O_DIRECTORY) && !fmode.is_dir() {
                     return Err(Errno::ENOTDIR);
                 }
-                if fmode.is_dir() && flags.is_writable() {
-                    return Err(Errno::EISDIR);
-                }
-                if !flags.contains(OpenFlags::O_PATH) {
+                if !is_opath {
+                    if fmode.is_dir() && flags.is_writable() {
+                        return Err(Errno::EISDIR);
+                    }
                     Self::check_permission(
                         &st,
                         flags.is_readable(),
@@ -822,7 +894,7 @@ impl Vfs {
                         gid,
                     )?;
                 }
-                node
+                (node, canonical_opt)
             }
             Err(Errno::ENOENT) if want_creat => {
                 if path.ends_with('/') {
@@ -833,12 +905,21 @@ impl Vfs {
                 self.dcache
                     .invalidate(parent.mount_id, parent.inode.ino(), &leaf);
                 KernelServices::emit_fs_notify(&parent.canonical_path, &leaf, IN_CREATE);
-                created
+                let full = if parent.canonical_path == "/" {
+                    alloc::format!("/{}", leaf)
+                } else {
+                    alloc::format!("{}/{}", parent.canonical_path, leaf)
+                };
+                (created, Some(full))
             }
             Err(e) => return Err(e),
         };
 
-        inode.open(flags)
+        if is_opath {
+            return Ok((Arc::new(OPathFile { inode, flags }), canon_out));
+        }
+
+        Ok((inode.open(flags)?, canon_out))
     }
 
     fn find_block_device(&self, source: &str) -> SysResult<Arc<dyn BlockDevice>> {
@@ -866,6 +947,17 @@ impl VfsOps for Vfs {
     ) -> SysResult<Arc<dyn FileOps>> {
         let (uid, gid) = Self::current_creds();
         self.open_as(cwd, path, flags, mode, uid, gid)
+    }
+
+    fn open_with_path(
+        &self,
+        cwd: &str,
+        path: &str,
+        flags: OpenFlags,
+        mode: FileMode,
+    ) -> SysResult<(Arc<dyn FileOps>, Option<String>)> {
+        let (uid, gid) = Self::current_creds();
+        self.open_as_with_path(cwd, path, flags, mode, uid, gid)
     }
 
     fn lookup(&self, cwd: &str, path: &str, follow_symlinks: bool) -> SysResult<Arc<dyn InodeOps>> {

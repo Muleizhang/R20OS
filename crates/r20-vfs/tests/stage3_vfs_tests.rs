@@ -1077,4 +1077,55 @@ fn test_stage3_global_hooks_sysfs_pty_procfs_and_proc_net() {
     assert!(net_tcp.contains("local_address") && net_tcp.contains("0F02000A:1F90"));
     let net_udp = read_str("/proc/net/udp");
     assert!(net_udp.contains("local_address") && net_udp.contains("00000000:0035"));
+
+    // 5. Verify `O_PATH | O_NOFOLLOW` on sysfs symlink + `/proc/<pid>/fd/N` `fd_reopen`
+    //    preserving canonical sysfs path and `SYSFS_MAGIC` (required by systemd 257 libudev1).
+    let (card_opath, _) = vfs
+        .open_with_path(
+            "/",
+            "/sys/class/drm/card0",
+            OpenFlags::O_PATH | OpenFlags::O_NOFOLLOW,
+            FileMode::reg(0),
+        )
+        .unwrap();
+    assert!(FileMode::new(card_opath.stat().unwrap().st_mode).is_symlink());
+    assert_eq!(
+        card_opath.readlink().unwrap(),
+        "../../devices/pci0000:00/0000:00:02.0/drm/card0"
+    );
+    let mut dummy = [0u8; 8];
+    assert_eq!(card_opath.read(&mut dummy).err(), Some(Errno::EBADF));
+
+    let (dir_opath, canon_dir) = vfs
+        .open_with_path(
+            "/",
+            "/sys/class/drm/card0",
+            OpenFlags::O_PATH,
+            FileMode::reg(0),
+        )
+        .unwrap();
+    assert_eq!(
+        canon_dir.as_deref(),
+        Some("/sys/devices/pci0000:00/0000:00:02.0/drm/card0")
+    );
+    assert!(FileMode::new(dir_opath.stat().unwrap().st_mode).is_dir());
+    assert_eq!(
+        read_str("/sys/devices/pci0000:00/0000:00:02.0/boot_vga"),
+        "1\n"
+    );
+
+    // Reopen `dir_opath` via `/proc/42/fd/3` (reusing the mock proc inspector hook) ->
+    // verify `open_with_path` yields a readable directory AND preserves `/sys/...` + `SYSFS_MAGIC`.
+    *PIPE_FD3.lock().unwrap() = Some(Arc::clone(&dir_opath));
+    let (reopened, _) = vfs
+        .open_with_path("/", "/proc/42/fd/3", OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY, FileMode::reg(0))
+        .unwrap();
+    let card_ents = reopened.readdir().unwrap();
+    assert!(card_ents.iter().any(|e| e.name == "uevent"));
+    assert_eq!(
+        vfs.statfs("/sys/devices/pci0000:00/0000:00:02.0/drm/card0")
+            .unwrap()
+            .f_type,
+        SYSFS_MAGIC
+    );
 }

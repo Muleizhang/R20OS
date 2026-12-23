@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use r20_core::errno::{Errno, SysResult};
 use r20_core::net_iface::{
-    Ipv4Addr, Ipv6Addr, NetOps, SockType, SocketAddr, NETLINK_KOBJECT_UEVENT,
+    Ipv4Addr, Ipv6Addr, NetOps, SockType, SocketAddr, UCred, NETLINK_KOBJECT_UEVENT,
 };
 use r20_core::services::KernelServices;
 use r20_core::sync::{IrqSpinLock, LockRank, PollEvents, WaitQueue};
@@ -380,6 +380,7 @@ struct NetlinkInner {
     sndbuf: usize,
     shut_rd: bool,
     shut_wr: bool,
+    passcred: bool,
     so_error: i32,
     rcv_timeout_ns: Option<u64>,
 }
@@ -432,6 +433,7 @@ impl NetlinkSocket {
                     sndbuf: NETLINK_DEFAULT_SNDBUF,
                     shut_rd: false,
                     shut_wr: false,
+                    passcred: false,
                     so_error: 0,
                     rcv_timeout_ns: None,
                 },
@@ -550,7 +552,9 @@ impl NetlinkSocket {
             inner.pid = assigned_pid;
             inner.groups = groups;
             inner.bound = true;
-            let replay = self.protocol == NETLINK_KOBJECT_UEVENT && groups != 0 && !inner.replayed;
+            let replay = self.protocol == NETLINK_KOBJECT_UEVENT
+                && (groups & UEVENT_GROUP_KERNEL) != 0
+                && !inner.replayed;
             if replay {
                 inner.replayed = true;
             }
@@ -653,14 +657,44 @@ impl NetlinkSocket {
                     } else {
                         0
                     };
-                    let dump_mode = is_dump || req_ifindex == 0;
+                    // Parse optional `IFLA_IFNAME` (rtattr type 3) after the 16-byte `ifinfomsg`
+                    // so `ip addr show eth0` resolves `eth0` directly instead of dumping `lo`.
+                    let mut req_ifname: Option<&str> = None;
+                    if !is_dump && req_ifindex == 0 && body.len() > 16 {
+                        let mut pos = 16usize;
+                        while pos + 4 <= body.len() {
+                            let rta_len = u16::from_ne_bytes([body[pos], body[pos + 1]]) as usize;
+                            let rta_type = u16::from_ne_bytes([body[pos + 2], body[pos + 3]]) & 0x3fff;
+                            if rta_len < 4 || pos + rta_len > body.len() {
+                                break;
+                            }
+                            if rta_type == IFLA_IFNAME {
+                                let raw = &body[pos + 4..pos + rta_len];
+                                let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                                if let Ok(s) = core::str::from_utf8(&raw[..nul]) {
+                                    if !s.is_empty() {
+                                        req_ifname = Some(s);
+                                    }
+                                }
+                                break;
+                            }
+                            pos += (rta_len + 3) & !3;
+                        }
+                    }
+                    let dump_mode = is_dump || (req_ifindex == 0 && req_ifname.is_none());
                     let mflag = if dump_mode { NLM_F_MULTI } else { 0 };
                     let mut matched = 0usize;
 
                     if !ifaces.is_empty() {
                         for iface in &ifaces {
-                            if !dump_mode && iface.index as i32 != req_ifindex {
-                                continue;
+                            if !dump_mode {
+                                if let Some(want_name) = req_ifname {
+                                    if iface.name_str() != want_name {
+                                        continue;
+                                    }
+                                } else if iface.index as i32 != req_ifindex {
+                                    continue;
+                                }
                             }
                             let is_lo = (iface.flags & IFF_LOOPBACK) != 0;
                             let ifi_type = if is_lo { ARPHRD_LOOPBACK } else { ARPHRD_ETHER };
@@ -681,7 +715,13 @@ impl NetlinkSocket {
                         }
                     } else {
                         // Fallback when constructed without a NetStack handle.
-                        if dump_mode || req_ifindex == 1 {
+                        let want_lo = dump_mode
+                            || req_ifindex == 1
+                            || req_ifname == Some("lo");
+                        let want_eth0 = dump_mode
+                            || req_ifindex == 2
+                            || req_ifname == Some("eth0");
+                        if want_lo {
                             replies.push(build_newlink_msg(
                                 1,
                                 ARPHRD_LOOPBACK,
@@ -696,7 +736,7 @@ impl NetlinkSocket {
                             ));
                             matched += 1;
                         }
-                        if dump_mode || req_ifindex == 2 {
+                        if want_eth0 {
                             replies.push(build_newlink_msg(
                                 2,
                                 ARPHRD_ETHER,
@@ -726,63 +766,76 @@ impl NetlinkSocket {
                 }
                 RTM_GETADDR => {
                     let req_family = body.first().copied().unwrap_or(AF_UNSPEC_U8);
+                    let req_ifindex = if body.len() >= 8 {
+                        u32::from_ne_bytes([body[4], body[5], body[6], body[7]])
+                    } else {
+                        0
+                    };
                     let want_v4 = req_family == AF_UNSPEC_U8 || req_family == AF_INET_U8;
                     let want_v6 = req_family == AF_UNSPEC_U8 || req_family == AF_INET6_U8;
                     let mflag = NLM_F_MULTI;
 
                     if want_v4 {
-                        replies.push(build_newaddr_v4_msg(
-                            1,
-                            "lo",
-                            Ipv4Addr::LOCALHOST,
-                            8,
-                            RT_SCOPE_HOST,
-                            None,
-                            mflag,
-                            nlmsg_seq,
-                            dst_pid,
-                        ));
-                        replies.push(build_newaddr_v4_msg(
-                            2,
-                            "eth0",
-                            cfg.ipv4,
-                            cfg.ipv4_prefix_len,
-                            RT_SCOPE_UNIVERSE,
-                            Some(cfg.ipv4_broadcast()),
-                            mflag,
-                            nlmsg_seq,
-                            dst_pid,
-                        ));
-                    }
-                    if want_v6 {
-                        replies.push(build_newaddr_v6_msg(
-                            1,
-                            Ipv6Addr::LOCALHOST,
-                            128,
-                            RT_SCOPE_HOST,
-                            mflag,
-                            nlmsg_seq,
-                            dst_pid,
-                        ));
-                        replies.push(build_newaddr_v6_msg(
-                            2,
-                            cfg.ipv6_link_local,
-                            64,
-                            RT_SCOPE_LINK,
-                            mflag,
-                            nlmsg_seq,
-                            dst_pid,
-                        ));
-                        if let Some(g) = cfg.ipv6_global {
-                            replies.push(build_newaddr_v6_msg(
-                                2,
-                                g,
-                                cfg.ipv6_prefix_len,
-                                RT_SCOPE_UNIVERSE,
+                        if req_ifindex == 0 || req_ifindex == 1 {
+                            replies.push(build_newaddr_v4_msg(
+                                1,
+                                "lo",
+                                Ipv4Addr::LOCALHOST,
+                                8,
+                                RT_SCOPE_HOST,
+                                None,
                                 mflag,
                                 nlmsg_seq,
                                 dst_pid,
                             ));
+                        }
+                        if req_ifindex == 0 || req_ifindex == 2 {
+                            replies.push(build_newaddr_v4_msg(
+                                2,
+                                "eth0",
+                                cfg.ipv4,
+                                cfg.ipv4_prefix_len,
+                                RT_SCOPE_UNIVERSE,
+                                Some(cfg.ipv4_broadcast()),
+                                mflag,
+                                nlmsg_seq,
+                                dst_pid,
+                            ));
+                        }
+                    }
+                    if want_v6 {
+                        if req_ifindex == 0 || req_ifindex == 1 {
+                            replies.push(build_newaddr_v6_msg(
+                                1,
+                                Ipv6Addr::LOCALHOST,
+                                128,
+                                RT_SCOPE_HOST,
+                                mflag,
+                                nlmsg_seq,
+                                dst_pid,
+                            ));
+                        }
+                        if req_ifindex == 0 || req_ifindex == 2 {
+                            replies.push(build_newaddr_v6_msg(
+                                2,
+                                cfg.ipv6_link_local,
+                                64,
+                                RT_SCOPE_LINK,
+                                mflag,
+                                nlmsg_seq,
+                                dst_pid,
+                            ));
+                            if let Some(g) = cfg.ipv6_global {
+                                replies.push(build_newaddr_v6_msg(
+                                    2,
+                                    g,
+                                    cfg.ipv6_prefix_len,
+                                    RT_SCOPE_UNIVERSE,
+                                    mflag,
+                                    nlmsg_seq,
+                                    dst_pid,
+                                ));
+                            }
                         }
                     }
                     replies.push(build_nlmsg_done(nlmsg_seq, dst_pid));
@@ -963,6 +1016,33 @@ impl NetlinkSocket {
                 false,
             )?;
         }
+    }
+
+    pub fn recvfrom_with_cred(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nonblock: bool,
+    ) -> SysResult<(usize, SocketAddr, Option<UCred>)> {
+        let (n, src) = self.recvfrom(buf, flags, nonblock)?;
+        let cred = if self.passcred() {
+            Some(UCred {
+                pid: 0,
+                uid: 0,
+                gid: 0,
+            })
+        } else {
+            None
+        };
+        Ok((n, src, cred))
+    }
+
+    pub fn set_passcred(&self, val: bool) {
+        self.inner.lock().passcred = val;
+    }
+
+    pub fn passcred(&self) -> bool {
+        self.inner.lock().passcred
     }
 
     pub fn shutdown(&self, how: i32) -> SysResult<()> {

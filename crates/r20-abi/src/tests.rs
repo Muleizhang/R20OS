@@ -3317,3 +3317,106 @@ fn test_nested_epoll_nonconsuming_and_epollet_event_gen() {
         assert_eq!(call_x86(nr_x86_64::NR_CLOSE, [fd as usize, 0, 0, 0, 0, 0]), 0);
     }
 }
+
+#[test]
+fn test_posix_timers_itimers_alarm_and_sigsuspend_mask() {
+    use crate::types::{ITimerSpec, ITimerVal, SigEvent, ITIMER_REAL, SIGEV_SIGNAL};
+    use r20_core::sched_iface::SignalSet;
+    use r20_core::time::{Timespec, Timeval};
+
+    let _serial = lock_test();
+
+    // 1. POSIX `timer_create` / `timer_settime` / `timer_gettime` / `timer_getoverrun` / `timer_delete`
+    //    verified across both x86_64 and asm-generic syscall tables (fixes Vim 9 E1286).
+    let mut tid_x86: i32 = -1;
+    let sev = SigEvent {
+        sigev_value: 0,
+        sigev_signo: 14, // SIGALRM
+        sigev_notify: SIGEV_SIGNAL,
+        sigev_notify_thread_id: 0,
+        _pad: [0; 11],
+    };
+    assert_eq!(
+        call_x86(
+            nr_x86_64::NR_TIMER_CREATE,
+            [1 /* CLOCK_MONOTONIC */, &sev as *const _ as usize, &mut tid_x86 as *mut _ as usize, 0, 0, 0]
+        ),
+        0
+    );
+    assert!(tid_x86 >= 0);
+
+    let new_spec = ITimerSpec {
+        it_interval: Timespec { tv_sec: 0, tv_nsec: 50_000_000 },
+        it_value: Timespec { tv_sec: 5, tv_nsec: 0 },
+    };
+    let mut old_spec = ITimerSpec::default();
+    assert_eq!(
+        call_generic(
+            ArchKind::Aarch64,
+            nr_generic::NR_TIMER_SETTIME,
+            [tid_x86 as usize, 0, &new_spec as *const _ as usize, &mut old_spec as *mut _ as usize, 0, 0]
+        ),
+        0
+    );
+    assert!(crate::process::has_active_timers());
+
+    let mut cur_spec = ITimerSpec::default();
+    assert_eq!(
+        call_generic(
+            ArchKind::Riscv64,
+            nr_generic::NR_TIMER_GETTIME,
+            [tid_x86 as usize, &mut cur_spec as *mut _ as usize, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert!(cur_spec.it_value.tv_sec > 0 || cur_spec.it_value.tv_nsec > 0);
+    assert_eq!(cur_spec.it_interval.tv_nsec, 50_000_000);
+    assert_eq!(
+        call_generic(ArchKind::Loongarch64, nr_generic::NR_TIMER_GETOVERRUN, [tid_x86 as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call_x86(nr_x86_64::NR_TIMER_DELETE, [tid_x86 as usize, 0, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call_x86(nr_x86_64::NR_TIMER_GETTIME, [tid_x86 as usize, &mut cur_spec as *mut _ as usize, 0, 0, 0, 0]),
+        Errno::EINVAL.to_isize()
+    );
+
+    // 2. `setitimer` / `getitimer` + `alarm`
+    let itv = ITimerVal {
+        it_interval: Timeval { tv_sec: 0, tv_usec: 0 },
+        it_value: Timeval { tv_sec: 4, tv_usec: 0 },
+    };
+    let mut old_itv = ITimerVal::default();
+    assert_eq!(
+        call_x86(
+            nr_x86_64::NR_SETITIMER,
+            [ITIMER_REAL as usize, &itv as *const _ as usize, &mut old_itv as *mut _ as usize, 0, 0, 0]
+        ),
+        0
+    );
+    let mut cur_itv = ITimerVal::default();
+    assert_eq!(
+        call_generic(
+            ArchKind::Aarch64,
+            nr_generic::NR_GETITIMER,
+            [ITIMER_REAL as usize, &mut cur_itv as *mut _ as usize, 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert!(cur_itv.it_value.tv_sec > 0 || cur_itv.it_value.tv_usec > 0);
+    let prev_alarm = call_x86(nr_x86_64::NR_ALARM, [0, 0, 0, 0, 0, 0]);
+    assert!(prev_alarm >= 1);
+    assert!(!crate::process::has_active_timers());
+
+    // 3. `TIF_RESTORE_SIGMASK` saved `rt_sigsuspend` mask tracking + cleanup
+    let proc = current_process();
+    let test_mask = SignalSet(1u64 << 13);
+    crate::process::set_saved_sigsuspend_mask(proc.pid, 9999, test_mask);
+    assert!(crate::process::has_saved_sigsuspend_masks());
+    assert_eq!(crate::process::take_saved_sigsuspend_mask(proc.pid, 9999), Some(test_mask));
+    assert_eq!(crate::process::take_saved_sigsuspend_mask(proc.pid, 9999), None);
+    assert!(!crate::process::has_saved_sigsuspend_masks());
+}

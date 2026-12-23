@@ -2,17 +2,17 @@
 """End-to-end Layer 3 + Layer 4 verification harness for R20 Desktop & SLIRP Networking.
 
 Runs a live x86_64 KVM QEMU guest booting directly from a writable (non-snapshot) copy of
-`r20/build/desktop-x86_64.img` and verifies:
+`r20/build/desktop-x86_64.img` (Debian 13 trixie / glibc 2.41) and verifies:
   1. Real 4 MiB host HTTP download over QEMU SLIRP (`10.0.2.2`) with exact SHA256 match.
-  2. Real outbound HTTPS (`curl`) + `apk update` over DNS `10.0.2.3`.
+  2. Real outbound HTTPS (`curl`) + `apt-get update` + `r20-pkg install` local `.deb` (`hello`).
   3. Real `seatd` + `labwc` (wlroots 0.18) + `yambar` + `foot` (live `/dev/pts/N`) +
-     `galculator` (GTK3 Wayland) + `XWayland` (`xdpyinfo` + `xclock`) + `dillo`.
+     `galculator` (GTK3 Wayland) + `XWayland` (`xdpyinfo` + `xclock`) + `firefox-esr`.
   4. QMP `screendump` PPM -> PNG capture & pixel diversity check (top bar, wallpaper, windows).
   5. Live QMP absolute pointer move/click (`virtio-tablet-pci`) + `Alt+Return` keyboard shortcut
-     (`virtio-keyboard-pci`), verifying `labwc` spawns a 2nd `foot` window AND framebuffer pixels
-     visibly change after live input!
+     (`virtio-keyboard-pci`), verifying `labwc` spawns a 2nd `foot` window, executes `ls`, runs
+     Firefox ESR SpiderMonkey JS + live HTTPS, and visibly updates framebuffer pixels.
   6. Clean `sync && poweroff -f` followed by host `e2fsck -fn` CLEAN check and `debugfs` verification
-     of persisted `/var/log/r20-desktop-smoke.txt` on the writable ext4 root image.
+     of persisted `/var/log/r20-desktop-smoke.txt` and `/usr/bin/hello` on the writable ext4 image.
 """
 
 from __future__ import annotations
@@ -189,7 +189,7 @@ def start_payload_server(payload: bytes) -> tuple[socketserver.TCPServer, int, l
                     "h1{color:#38bdf8;font-size:44px;}"
                     ".card{background:#1e293b;border:2px solid #38bdf8;border-radius:14px;padding:28px;font-size:26px;}"
                     ".ok{color:#4ade80;font-weight:bold;font-size:32px;}</style></head><body>"
-                    "<h1>R20 Pure-Rust OS — Firefox 136 on Wayland 1080p</h1>"
+                    "<h1>R20 Pure-Rust OS — Firefox ESR on Debian 13 Wayland 1080p</h1>"
                     "<div class='card'><div id='status' class='ok'>WAITING FOR JS...</div>"
                     "<div id='info'></div></div><script>"
                     "const sum=[10,20,30,40].reduce((a,b)=>a+b,0);"
@@ -266,12 +266,12 @@ def main() -> int:
     ap.add_argument(
         "--screenshot-firefox-js",
         default=str(R20_ROOT / "build" / "r20_firefox_js.png"),
-        help="Output PNG path for Firefox 136 SpiderMonkey JS test page",
+        help="Output PNG path for Firefox ESR SpiderMonkey JS test page",
     )
     ap.add_argument(
         "--screenshot-firefox-https",
         default=str(R20_ROOT / "build" / "r20_firefox_https.png"),
-        help="Output PNG path for Firefox 136 live HTTPS example.com page",
+        help="Output PNG path for Firefox ESR live HTTPS example.com page",
     )
     ap.add_argument("--hold", type=int, default=26, help="Desktop hold seconds for QMP capture + input + Firefox")
     ap.add_argument("--timeout", type=int, default=120, help="Overall QEMU timeout seconds")
@@ -314,7 +314,7 @@ def main() -> int:
             "-machine", "q35",
             "-enable-kvm",
             "-cpu", "host",
-            "-m", "3G",
+            "-m", "8G",
             "-smp", "4",
             "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -426,7 +426,7 @@ def main() -> int:
                 f"stats={stats2} | changed_pixels_after_input={changed_px}"
             )
 
-            # Launch real upstream Firefox 136 from interactive foot -> verify SpiderMonkey JS + live HTTPS!
+            # Launch real upstream Firefox ESR from interactive foot -> verify SpiderMonkey JS + live HTTPS!
             qmp_type_text(qmp, f"r20-firefox http://10.0.2.2:{http_port}/js-test.html >/tmp/ff.log 2>&1 &\n")
             ff_t0 = time.monotonic()
             while time.monotonic() - ff_t0 < 15.0:
@@ -493,7 +493,7 @@ def main() -> int:
         if "R20_INTERACTIVE_FOOT_LS_OK" not in log_text:
             failures.append("interactive foot terminal failed to execute live `ls` command")
         if not js_hits or not any("sum=100" in h for h in js_hits):
-            failures.append(f"Firefox 136 SpiderMonkey JS callback did not arrive (js_hits={js_hits})")
+            failures.append(f"Firefox ESR SpiderMonkey JS callback did not arrive (js_hits={js_hits})")
         if stats1["width"] != 1920 or stats1["height"] != 1080:
             failures.append(f"unexpected framebuffer size {stats1['width']}x{stats1['height']} (expected 1920x1080)")
         if stats1["non_black_pct"] < 50.0 or stats1["distinct_colors"] < 64:
@@ -518,6 +518,16 @@ def main() -> int:
         print(f"[verify] persisted ext4 record: {persisted_txt!r}")
         if "R20_EXT4_PERSIST_OK fail=0" not in persisted_txt:
             failures.append(f"persisted ext4 marker missing or failed: {persisted_txt!r}")
+
+        persisted_deb = subprocess.run(
+            ["debugfs", "-R", "stat /usr/bin/hello", str(rw_img)],
+            capture_output=True,
+            text=True,
+        )
+        if "Type: regular" not in persisted_deb.stdout:
+            failures.append(f"persisted .deb binary /usr/bin/hello missing on ext4 image: {persisted_deb.stdout.strip()!r}")
+        else:
+            print("[verify] persisted .deb binary /usr/bin/hello verified on ext4 image")
 
         if failures:
             print(f"[verify] FAILED ({len(failures)} issues) in {elapsed:.2f}s:", file=sys.stderr)

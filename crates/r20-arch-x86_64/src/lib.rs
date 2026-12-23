@@ -172,6 +172,21 @@ mod tests {
         assert!(restored_flags.contains(PageFlags::USER_RO));
         assert!(pt.translate(sub_c).is_none());
         assert_eq!(HUGE_PAGE_SIZE, 2 * 1024 * 1024);
+
+        // 5. `map_2m` rejects live 4 KiB pages with EEXIST, then reclaims the empty L1 PT once unmapped.
+        let va2m_d = VirtAddr::new(0x0000_0000_0A00_0000);
+        let pa2m_d = PhysAddr::new(0x0000_0000_2600_0000);
+        let sub_d = VirtAddr::new(va2m_d.as_u64() + 4 * PAGE_SIZE as u64);
+        pt.map_4k(sub_d, PhysAddr::new(0x0000_0000_2600_4000), PageFlags::USER_RW)
+            .unwrap();
+        assert_eq!(pt.map_2m(va2m_d, pa2m_d, PageFlags::USER_RW), Err(Errno::EEXIST));
+        assert_eq!(
+            pt.unmap_4k(sub_d).unwrap(),
+            PhysAddr::new(0x0000_0000_2600_4000)
+        );
+        pt.map_2m(va2m_d, pa2m_d, PageFlags::USER_RW).unwrap();
+        assert_eq!(pt.translate(va2m_d).unwrap().0, pa2m_d);
+        assert_eq!(pt.unmap_2m(va2m_d).unwrap(), pa2m_d);
     }
 
     #[test]

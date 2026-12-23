@@ -304,11 +304,15 @@ def build_launch_command(args: argparse.Namespace) -> tuple[list[str], str, list
     use_mq = not args.no_mq
     blk_mq = f",num-queues={args.blk_queues}" if (use_mq and args.blk_queues > 1) else ""
     if is_desktop and desktop_disk is not None:
-        snap = "" if (args.rw and args.mode == "desktop") else ",snapshot=on"
+        # `--mode desktop` defaults to READ-WRITE persistence so `apt`/`r20-pkg`/user files persist
+        # across reboots (pass `--snapshot` for an ephemeral throwaway session).
+        # `--mode desktop-smoke` stays ephemeral (`snapshot=on`) unless `--rw` is explicitly passed.
+        use_rw = (args.mode == "desktop" and not args.snapshot) or (args.rw and not args.snapshot)
+        snap = "" if use_rw else ",snapshot=on"
         if snap:
-            notes.append("desktop disk attached with snapshot=on (pass --rw to persist writes)")
+            notes.append("desktop disk attached with snapshot=on (ephemeral; writes discarded on exit)")
         else:
-            notes.append("desktop disk attached READ-WRITE (--rw)")
+            notes.append("desktop disk attached READ-WRITE (persistent ext4; pass --snapshot for ephemeral)")
         cmd += [
             "-drive",
             f"file={desktop_disk},if=none,format=raw{snap},id=blk0",
@@ -384,7 +388,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--mode",
         choices=("interactive", "gui", "desktop", "desktop-smoke"),
         default="interactive",
-        help="Boot mode: interactive, gui (built-in Wayland), desktop (Alpine labwc), or desktop-smoke.",
+        help="Boot mode: interactive, gui (built-in Wayland), desktop (Debian 13 labwc), or desktop-smoke.",
     )
     ap.add_argument(
         "--display",
@@ -410,7 +414,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--rw",
         action="store_true",
-        help="Attach desktop disk read-write instead of snapshot=on (persists apk/user changes).",
+        help="Attach desktop disk read-write (default for --mode desktop; opts in to RW for desktop-smoke).",
+    )
+    ap.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="Attach desktop disk with snapshot=on (ephemeral session; overrides default RW in --mode desktop).",
     )
     ap.add_argument(
         "--no-initrd",

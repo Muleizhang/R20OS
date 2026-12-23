@@ -795,6 +795,10 @@ impl InodeOps for SysNode {
                     ino: 128,
                     target: String::from("../../../bus/pci"),
                 })),
+                "boot_vga" => Ok(Arc::new(SysNode::StaticFile {
+                    ino: 129,
+                    content: b"1\n".to_vec(),
+                })),
                 "drm" => Ok(Arc::new(SysNode::DevicesPciGpuDrmDir)),
                 _ => Err(Errno::ENOENT),
             },
@@ -1127,6 +1131,7 @@ impl InodeOps for SysNode {
                 Dirent { ino: 126, file_type: DT_REG, name: String::from("config") },
                 Dirent { ino: 127, file_type: DT_REG, name: String::from("uevent") },
                 Dirent { ino: 128, file_type: DT_LNK, name: String::from("subsystem") },
+                Dirent { ino: 129, file_type: DT_REG, name: String::from("boot_vga") },
                 Dirent { ino: 105, file_type: DT_DIR, name: String::from("drm") },
             ]),
             SysNode::DevicesPciGpuDrmDir => Ok(vec![

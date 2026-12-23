@@ -366,6 +366,21 @@ mod tests {
             assert_eq!(lp_pa, PhysAddr::new(pa2m_b.as_u64() + (HUGE_PAGE_SIZE - PAGE_SIZE) as u64));
             assert!(lp_flags.contains(PageFlags::USER_RX));
             assert!(!lp_flags.contains(PageFlags::HUGE));
+
+            // 6. `map_2m` rejects active 4 KiB L0 entries with EEXIST, then reclaims empty L0 once unmapped.
+            let va2m_re = VirtAddr::new(0x0000_0000_2080_0000);
+            let pa2m_re = PhysAddr::new(0x0000_0000_8400_0000);
+            let sub_re = VirtAddr::new(va2m_re.as_u64() + 3 * PAGE_SIZE as u64);
+            pt.map_4k(sub_re, PhysAddr::new(0x0000_0000_8400_3000), PageFlags::USER_RW)
+                .unwrap();
+            assert_eq!(pt.map_2m(va2m_re, pa2m_re, PageFlags::USER_RW), Err(Errno::EEXIST));
+            assert_eq!(
+                pt.unmap_4k(sub_re).unwrap(),
+                PhysAddr::new(0x0000_0000_8400_3000)
+            );
+            pt.map_2m(va2m_re, pa2m_re, PageFlags::USER_RW).unwrap();
+            assert_eq!(pt.translate(va2m_re).unwrap().0, pa2m_re);
+            assert_eq!(pt.unmap_2m(va2m_re).unwrap(), pa2m_re);
         }
 
         // Verify zero page-table frame leaks on Drop!

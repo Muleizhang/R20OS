@@ -480,8 +480,16 @@ impl PageTableOps for LoongArchPageTable {
         let pmd_pa = self.ensure_pmd_table(va)?;
         let pmd_idx = vpn_index(va, 1);
         let pmd_ent = self.read_entry(pmd_pa, pmd_idx);
+        let mut reclaim_pt: Option<PhysAddr> = None;
         if is_entry_present(pmd_ent) && !is_pmd_huge(pmd_ent) {
-            return Err(Errno::EEXIST);
+            // Reclaim an empty leftover 4 KiB page table (e.g. after `unmap_4k` / `mremap`),
+            // while rejecting active 4 KiB mappings with `EEXIST`.
+            let pt_pa = PhysAddr::new(pmd_ent & PTE_PA_4K_MASK);
+            let has_live = (0..PT_ENTRIES).any(|i| self.read_entry(pt_pa, i) != 0);
+            if has_live {
+                return Err(Errno::EEXIST);
+            }
+            reclaim_pt = Some(pt_pa);
         }
 
         let pte = encode_pte_2m(pa, flags | PageFlags::HUGE);
@@ -490,6 +498,11 @@ impl PageTableOps for LoongArchPageTable {
         // Flush all non-global TLB entries so any stale 4 KiB V=0 miss entry placed at
         // `huge_base + off` by `.Ltlb_refill_miss` is evicted before returning to user.
         self.flush_tlb_all();
+        if let Some(pt_pa) = reclaim_pt {
+            if let Some(pos) = self.owned_tables.iter().position(|f| f.pa() == pt_pa) {
+                self.owned_tables.swap_remove(pos);
+            }
+        }
         Ok(())
     }
 

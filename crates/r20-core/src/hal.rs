@@ -233,6 +233,15 @@ pub trait TrapFrame {
         self.set_flags(regs.flags);
     }
 
+    /// Reset all general-purpose registers for a fresh `execve` image (matches Linux
+    /// `start_thread` / `ELF_PLAT_INIT`: clears caller GPRs including x86_64 `%rdx` `rtld_fini`).
+    fn reset_for_exec(&mut self, entry: usize, sp: usize, tls: usize) {
+        self.set_ip(entry);
+        self.set_sp(sp);
+        self.set_ret(0);
+        self.set_tls(tls);
+    }
+
     /// Optional mutable `Any` view allowing `r20-kernel` to access full arch trap state
     /// (callee-saved registers for `fork`/`clone`, arch signal frames for `rt_sigreturn`).
     fn as_any_mut(&mut self) -> Option<&mut dyn core::any::Any> {

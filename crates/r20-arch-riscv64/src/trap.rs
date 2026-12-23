@@ -207,6 +207,11 @@ impl TrapFrame for RiscvTrapFrame {
     }
 
     #[inline]
+    fn reset_for_exec(&mut self, entry: usize, sp: usize, tls: usize) {
+        *self = Self::new_user(VirtAddr::new(entry as u64), VirtAddr::new(sp as u64), tls);
+    }
+
+    #[inline]
     fn is_user(&self) -> bool {
         (self.sstatus & SSTATUS_SPP) == 0
     }

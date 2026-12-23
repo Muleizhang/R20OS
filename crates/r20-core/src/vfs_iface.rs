@@ -383,6 +383,10 @@ pub trait FileOps: Send + Sync {
     fn readdir(&self) -> SysResult<Vec<Dirent>> {
         Err(Errno::ENOTDIR)
     }
+    /// Read symlink target from an `O_PATH | O_NOFOLLOW` symlink file description (`readlinkat(fd, "")`).
+    fn readlink(&self) -> SysResult<String> {
+        Err(Errno::EINVAL)
+    }
     fn flags(&self) -> OpenFlags {
         OpenFlags::O_RDWR
     }
@@ -533,6 +537,17 @@ pub trait VfsOps: Send + Sync {
         flags: OpenFlags,
         mode: FileMode,
     ) -> SysResult<Arc<dyn FileOps>>;
+    /// Open `path` and optionally return its canonical resolved path when symlinks were expanded
+    /// (`None` when the fast path confirmed the input path was already canonical).
+    fn open_with_path(
+        &self,
+        cwd: &str,
+        path: &str,
+        flags: OpenFlags,
+        mode: FileMode,
+    ) -> SysResult<(Arc<dyn FileOps>, Option<String>)> {
+        Ok((self.open(cwd, path, flags, mode)?, None))
+    }
     fn lookup(&self, cwd: &str, path: &str, follow_symlinks: bool) -> SysResult<Arc<dyn InodeOps>>;
     fn stat(&self, cwd: &str, path: &str, follow_symlinks: bool) -> SysResult<KStat>;
     fn mkdir(&self, cwd: &str, path: &str, mode: FileMode) -> SysResult<()>;

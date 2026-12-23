@@ -476,9 +476,16 @@ impl PageTableOps for X86PageTable {
         let pd_pa = self.ensure_next_table(pdpt_pa, pdpt_index(v), allow_user)?;
 
         let existing = unsafe { self.table_ref(pd_pa)[pd_index(v)] };
+        let mut reclaim_pt: Option<PhysAddr> = None;
         if (existing & PTE_PRESENT) != 0 && (existing & PTE_HUGE) == 0 {
-            // Existing 4 KiB page table occupies this 2 MiB slot.
-            return Err(Errno::EEXIST);
+            // Reclaim an empty leftover 4 KiB page table (e.g. after `unmap_4k` / `mremap`),
+            // while rejecting live 4 KiB mappings with `EEXIST`.
+            let pt_pa = PhysAddr::new(existing & PTE_ADDR_MASK);
+            let has_live = unsafe { self.table_ref(pt_pa) }.iter().any(|&e| e != 0);
+            if has_live {
+                return Err(Errno::EEXIST);
+            }
+            reclaim_pt = Some(pt_pa);
         }
 
         let pde = (pa.as_u64() & PTE_2M_ADDR_MASK) | flags_to_pte(flags | PageFlags::HUGE, true);
@@ -487,6 +494,9 @@ impl PageTableOps for X86PageTable {
         }
         if (existing & PTE_PRESENT) != 0 && self.is_active() {
             self.flush_tlb_page(va);
+        }
+        if let Some(pt_pa) = reclaim_pt {
+            free_pt_frame(pt_pa, self.host_heap_frames);
         }
         Ok(())
     }

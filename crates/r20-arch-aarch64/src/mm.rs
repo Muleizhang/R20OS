@@ -693,17 +693,27 @@ impl PageTableOps for Aarch64PageTable {
         let idx = l2_index(raw);
 
         let existing = self.read_entry(l2, idx);
+        let mut reclaim_l3: Option<PhysAddr> = None;
         if (existing & PTE_TYPE_MASK) == PTE_TYPE_TABLE {
-            // Do not silently leak an existing L3 table.
-            return Err(Errno::EEXIST);
+            // Reclaim an empty leftover L3 table (e.g. after `unmap_4k` / `mremap`),
+            // while rejecting live 4 KiB mappings with `EEXIST`.
+            let l3_pa = PhysAddr::new(existing & PTE_ADDR_MASK_4K);
+            let has_live = (0..ENTRIES_PER_TABLE).any(|i| self.read_entry(l3_pa, i) != 0);
+            if has_live {
+                return Err(Errno::EEXIST);
+            }
+            reclaim_l3 = Some(l3_pa);
         }
 
-        // Break-Before-Make if overwriting an existing 2 MiB block.
+        // Break-Before-Make if overwriting an existing 2 MiB block or empty L3 table pointer.
         // ARMv8-A D5.10.2: a 2 MiB block may be cached as smaller 4 KiB TLB entries across the
         // entire 2 MiB range, so use `tlbi_vmalle1is()` rather than a single 4 KiB `tlbi vae1is`.
         if (existing & PTE_VALID) != 0 {
             self.write_entry(l2, idx, 0);
             tlbi_vmalle1is();
+        }
+        if let Some(l3_pa) = reclaim_l3 {
+            Self::free_table_raw(self.alloc_mode, self.hhdm_offset, l3_pa);
         }
 
         let pte = encode_pte_2m(pa, flags | PageFlags::HUGE);

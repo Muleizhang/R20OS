@@ -1128,6 +1128,9 @@ extern "C" fn cpu_idle_trampoline() -> ! {
             hal.irq_enable();
         }
         drain_deferred_aspace_drops();
+        if r20_abi::process::has_active_timers() {
+            r20_abi::process::check_expired_timers();
+        }
         if let Some(sched) = r20_sched::scheduler() {
             let _ = sched.schedule_cpu_ex(cpu, false);
         }
@@ -1487,6 +1490,11 @@ fn on_user_return(frame: &mut dyn TrapFrame) {
     if KernelServices::has_pending_deferred_polls() {
         KernelServices::service_deferred_polls();
     }
+    // Check armed POSIX process timers (`timer_create`/`setitimer`/`alarm`) with 0-overhead
+    // fast path (1 Relaxed atomic load when no timers are armed).
+    if r20_abi::process::has_active_timers() {
+        r20_abi::process::check_expired_timers();
+    }
 
     let Some(sched) = r20_sched::scheduler() else {
         return;
@@ -1495,7 +1503,8 @@ fn on_user_return(frame: &mut dyn TrapFrame) {
     // 99.9% lock-free fast path: single-pass check for preemption or pending signals without
     // touching `TASK_EXEC_TABLE`, `Arc` refcounts, or repeated `cpu_id()` HAL vtable calls.
     let cpu = current_cpu_id() % MAX_CPUS;
-    if !sched.needs_user_return_work(cpu) {
+    let has_saved_mask = r20_abi::process::has_saved_sigsuspend_masks();
+    if !sched.needs_user_return_work(cpu) && !has_saved_mask {
         return;
     }
     let want_resched = sched.need_resched(cpu) && sched.can_preempt(cpu);
@@ -1504,7 +1513,7 @@ fn on_user_return(frame: &mut dyn TrapFrame) {
         return;
     }
     let has_pending = !sched.pending_signals_for(tid).is_empty();
-    if !want_resched && !has_pending {
+    if !want_resched && !has_pending && !has_saved_mask {
         return;
     }
 
@@ -1523,11 +1532,18 @@ fn on_user_return(frame: &mut dyn TrapFrame) {
     }
 
     // 2. Re-check pending signals after potential preemption/migration.
+    let saved_suspend_mask = if has_saved_mask {
+        r20_abi::process::take_saved_sigsuspend_mask(sched.current_pid(), tid.as_u64() as i32)
+    } else {
+        None
+    };
     let pending = sched.pending_signals_for(tid);
+    let mut restored_via_sigframe = false;
     if !pending.is_empty() {
         let old_mask = sched
             .sigprocmask_for(tid, SIG_SETMASK, None)
             .unwrap_or_default();
+        let restore_mask = saved_suspend_mask.unwrap_or(old_mask);
         // Capture pre-delivery `SigAction.flags` for the lowest unmasked pending signal so
         // `SA_SIGINFO`/`SA_ONSTACK`/`SA_RESTORER` are preserved even if `SA_RESETHAND` resets it.
         let deliverable = pending.0 & !old_mask.0;
@@ -1608,7 +1624,7 @@ fn on_user_return(frame: &mut dyn TrapFrame) {
                     handler: setup.handler,
                     flags,
                     restorer: setup.restorer,
-                    mask: old_mask,
+                    mask: restore_mask,
                 };
                 let alt_stack_top = if setup.on_altstack {
                     sched
@@ -1633,7 +1649,7 @@ fn on_user_return(frame: &mut dyn TrapFrame) {
                         arch_frame,
                         setup.sig,
                         &act,
-                        old_mask,
+                        restore_mask,
                         vdso_sigret,
                         alt_stack_top,
                         fault_info,
@@ -1660,10 +1676,16 @@ fn on_user_return(frame: &mut dyn TrapFrame) {
                             }
                         }
                     }
+                    restored_via_sigframe = true;
                 } else {
                     frame.from_portable(&portable);
                 }
             }
+        }
+    }
+    if !restored_via_sigframe {
+        if let Some(restore_mask) = saved_suspend_mask {
+            let _ = sched.sigprocmask_for(tid, SIG_SETMASK, Some(restore_mask));
         }
     }
 
@@ -1739,6 +1761,9 @@ pub fn secondary_cpu_idle_loop(cpu_id: usize) -> ! {
             hal.irq_enable();
         }
         drain_deferred_aspace_drops();
+        if r20_abi::process::has_active_timers() {
+            r20_abi::process::check_expired_timers();
+        }
         if let Some(sched) = r20_sched::scheduler() {
             let _ = sched.schedule_cpu_ex(cpu_id, false);
         }

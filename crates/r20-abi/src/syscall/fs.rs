@@ -434,8 +434,10 @@ pub fn sys_openat(
 
     with_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX, |path| {
         proc.with_at_base(dirfd, path, |base| {
-            let file = vfs.open(base, path, flags, eff_mode)?;
-            let full_path: Arc<str> = if is_clean_abs_path(path) {
+            let (file, canonical_opt) = vfs.open_with_path(base, path, flags, eff_mode)?;
+            let full_path: Arc<str> = if let Some(canon) = canonical_opt {
+                Arc::from(canon)
+            } else if is_clean_abs_path(path) {
                 Arc::from(path)
             } else {
                 Arc::from(normalize_path(base, path))
@@ -732,9 +734,23 @@ pub fn sys_readlinkat(
     }
     let path = read_user_cstr(VirtAddr::new(pathname as u64), PATH_MAX)?;
     let proc = current_process();
-    let base = proc.resolve_at_base(dirfd, &path)?;
     let vfs = KernelServices::vfs().ok_or(Errno::ENOSYS)?;
-    let target = vfs.readlink(&base, &path)?;
+    let target = if path.is_empty() && dirfd != crate::types::AT_FDCWD {
+        let entry = proc.fd_table.lock().get(dirfd).ok_or(Errno::EBADF)?;
+        match entry.file.readlink() {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(ref p) = entry.path {
+                    vfs.readlink("/", p)?
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    } else {
+        let base = proc.resolve_at_base(dirfd, &path)?;
+        vfs.readlink(&base, &path)?
+    };
     let bytes = target.as_bytes();
     let n = bytes.len().min(bufsiz);
     copy_to_user(VirtAddr::new(buf_ptr as u64), &bytes[..n])?;

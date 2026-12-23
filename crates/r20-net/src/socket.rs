@@ -67,6 +67,8 @@ pub const SO_PASSCRED: i32 = 16;
 pub const SO_PEERCRED: i32 = 17;
 pub const SO_RCVTIMEO: i32 = 20;
 pub const SO_SNDTIMEO: i32 = 21;
+pub const SO_ATTACH_FILTER: i32 = 26;
+pub const SO_DETACH_FILTER: i32 = 27;
 pub const SO_ACCEPTCONN: i32 = 30;
 pub const SO_SNDBUFFORCE: i32 = 32;
 pub const SO_RCVBUFFORCE: i32 = 33;
@@ -83,7 +85,9 @@ pub const TCP_QUICKACK: i32 = 12;
 
 pub const IP_TOS: i32 = 1;
 pub const IP_TTL: i32 = 2;
+pub const IP_RECVERR: i32 = 11;
 pub const IPV6_UNICAST_HOPS: i32 = 16;
+pub const IPV6_RECVERR: i32 = 25;
 pub const IPV6_V6ONLY: i32 = 26;
 pub const IPV6_TCLASS: i32 = 67;
 
@@ -1595,8 +1599,10 @@ impl SocketOps for SocketFile {
                 Ok((n, Some(src), ScmAncillary::new()))
             }
             SocketKind::Netlink(nl) => {
-                let (n, src) = nl.recvfrom(buf, flags, nb)?;
-                Ok((n, Some(src), ScmAncillary::new()))
+                let (n, src, cred) = nl.recvfrom_with_cred(buf, flags, nb)?;
+                let mut anc = ScmAncillary::new();
+                anc.cred = cred;
+                Ok((n, Some(src), anc))
             }
         }
     }
@@ -1722,11 +1728,14 @@ impl SocketOps for SocketFile {
                 }
                 SO_PASSCRED => {
                     let v = read_opt_bool(val)?;
-                    if let SocketKind::Unix(u) = &self.kind {
-                        u.set_passcred(v);
+                    match &self.kind {
+                        SocketKind::Unix(u) => u.set_passcred(v),
+                        SocketKind::Netlink(nl) => nl.set_passcred(v),
+                        _ => {}
                     }
                     Ok(())
                 }
+                SO_ATTACH_FILTER | SO_DETACH_FILTER => Ok(()),
                 SO_DEBUG | SO_DONTROUTE | SO_OOBINLINE => Ok(()),
                 _ => Err(Errno::ENOPROTOOPT),
             },
@@ -1827,6 +1836,10 @@ impl SocketOps for SocketFile {
                     }
                     Ok(())
                 }
+                IP_RECVERR => {
+                    let _ = read_opt_bool(val)?;
+                    Ok(())
+                }
                 _ => Err(Errno::ENOPROTOOPT),
             },
             IPPROTO_IPV6_OPT => match optname {
@@ -1839,6 +1852,10 @@ impl SocketOps for SocketFile {
                             return Err(Errno::ENOPROTOOPT)
                         }
                     }
+                    Ok(())
+                }
+                IPV6_RECVERR => {
+                    let _ = read_opt_bool(val)?;
                     Ok(())
                 }
                 IPV6_UNICAST_HOPS => {
@@ -1968,6 +1985,7 @@ impl SocketOps for SocketFile {
                 SO_PASSCRED => {
                     let v = match &self.kind {
                         SocketKind::Unix(u) => u.passcred(),
+                        SocketKind::Netlink(nl) => nl.passcred(),
                         _ => false,
                     };
                     write_opt_i32(out, if v { 1 } else { 0 })

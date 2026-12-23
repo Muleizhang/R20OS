@@ -372,6 +372,21 @@ mod tests {
                 Err(Errno::EINVAL)
             );
             assert_eq!(HUGE_PAGE_SIZE, 2 * 1024 * 1024);
+
+            // `map_2m` rejects live 4 KiB pages with EEXIST, then reclaims empty PT once unmapped.
+            let va2m_re = VirtAddr::new(0x0000_0001_0080_0000);
+            let pa2m_re = PhysAddr::new(0x0000_0000_8800_0000);
+            let sub_re = VirtAddr::new(va2m_re.as_u64() + 2 * PAGE_SIZE as u64);
+            pt.map_4k(sub_re, PhysAddr::new(0x0000_0000_8800_2000), PageFlags::USER_RW)
+                .unwrap();
+            assert_eq!(pt.map_2m(va2m_re, pa2m_re, PageFlags::USER_RW), Err(Errno::EEXIST));
+            assert_eq!(
+                pt.unmap_4k(sub_re).unwrap(),
+                PhysAddr::new(0x0000_0000_8800_2000)
+            );
+            pt.map_2m(va2m_re, pa2m_re, PageFlags::USER_RW).unwrap();
+            assert_eq!(pt.translate(va2m_re).unwrap().0, pa2m_re);
+            assert_eq!(pt.unmap_2m(va2m_re).unwrap(), pa2m_re);
         }
         assert_eq!(HOST_ALLOC_LIVE.load(Ordering::SeqCst), before);
     }

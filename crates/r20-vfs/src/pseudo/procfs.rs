@@ -910,13 +910,30 @@ impl InodeOps for ProcFdTargetInode {
     fn ino(&self) -> InodeId {
         self.ino
     }
-    fn open(&self, _flags: OpenFlags) -> SysResult<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> SysResult<Arc<dyn InodeOps>> {
+        if let Some(opath) = self.file.as_any().downcast_ref::<crate::vfs::OPathFile>() {
+            return opath.inode.lookup(name);
+        }
+        Err(Errno::ENOTDIR)
+    }
+    fn readlink(&self) -> SysResult<String> {
+        self.file.readlink()
+    }
+    fn open(&self, flags: OpenFlags) -> SysResult<Arc<dyn FileOps>> {
+        if let Some(opath) = self.file.as_any().downcast_ref::<crate::vfs::OPathFile>() {
+            if !flags.contains(OpenFlags::O_PATH) {
+                return opath.inode.open(flags);
+            }
+        }
         Ok(Arc::clone(&self.file))
     }
     fn stat(&self) -> SysResult<KStat> {
         self.file.stat()
     }
     fn readdir(&self) -> SysResult<Vec<Dirent>> {
+        if let Some(opath) = self.file.as_any().downcast_ref::<crate::vfs::OPathFile>() {
+            return opath.inode.readdir();
+        }
         self.file.readdir()
     }
 }

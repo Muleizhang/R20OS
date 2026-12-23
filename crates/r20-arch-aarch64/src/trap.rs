@@ -156,6 +156,11 @@ impl TrapFrame for Aarch64TrapFrame {
     }
 
     #[inline]
+    fn reset_for_exec(&mut self, entry: usize, sp: usize, tls: usize) {
+        *self = Self::new_user(VirtAddr::new(entry as u64), VirtAddr::new(sp as u64), tls);
+    }
+
+    #[inline]
     fn as_any_mut(&mut self) -> Option<&mut dyn core::any::Any> {
         Some(self)
     }

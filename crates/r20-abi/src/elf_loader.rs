@@ -101,6 +101,8 @@ pub struct LoadedElf {
     pub tls: Option<TlsTemplate>,
     /// Optional initial TLS pointer (`0` if libc initializes TLS via `arch_prctl`/`tp`).
     pub tls_base: usize,
+    /// Canonical resolved filesystem path of the executed ELF binary (for `/proc/self/exe`).
+    pub resolved_exe: String,
     /// Auxiliary vector written onto the user stack (for diagnostics and testing).
     pub auxv: Vec<Elf64Auxv>,
 }
@@ -930,6 +932,12 @@ fn finish_loaded_elf(
     let random_va = cursor;
 
     // 5. Assemble Linux auxiliary vector.
+    let (uid, euid, gid, egid) = if crate::process::CREDS_MODIFIED.load(core::sync::atomic::Ordering::Acquire) {
+        let c = *crate::process::current_process().creds.lock();
+        (c.uid as u64, c.euid as u64, c.gid as u64, c.egid as u64)
+    } else {
+        (0u64, 0u64, 0u64, 0u64)
+    };
     let mut auxv = vec![
         Elf64Auxv { key: AT_PHDR, val: main_info.phdr_va },
         Elf64Auxv { key: AT_PHENT, val: hdr.e_phentsize as u64 },
@@ -938,10 +946,10 @@ fn finish_loaded_elf(
         Elf64Auxv { key: AT_BASE, val: interp_base },
         Elf64Auxv { key: AT_FLAGS, val: 0 },
         Elf64Auxv { key: AT_ENTRY, val: main_info.entry },
-        Elf64Auxv { key: AT_UID, val: 0 },
-        Elf64Auxv { key: AT_EUID, val: 0 },
-        Elf64Auxv { key: AT_GID, val: 0 },
-        Elf64Auxv { key: AT_EGID, val: 0 },
+        Elf64Auxv { key: AT_UID, val: uid },
+        Elf64Auxv { key: AT_EUID, val: euid },
+        Elf64Auxv { key: AT_GID, val: gid },
+        Elf64Auxv { key: AT_EGID, val: egid },
         Elf64Auxv { key: AT_PLATFORM, val: platform_va },
         Elf64Auxv { key: AT_HWCAP, val: 0 },
         Elf64Auxv { key: AT_CLKTCK, val: 100 },
@@ -994,6 +1002,7 @@ fn finish_loaded_elf(
         vdso_base: VirtAddr::new(vdso_base),
         tls: main_info.tls,
         tls_base: 0,
+        resolved_exe: String::from(exec_path),
         auxv,
     })
 }
@@ -1017,10 +1026,11 @@ pub fn exec_from_vfs(
     };
 
     let mut head = [0u8; PAGE_SIZE];
-    let (main_file, main_meta) = {
-        let mut resolved: Option<(Arc<dyn FileOps>, ParsedElfMeta)> = None;
+    let (main_file, main_meta, resolved_exe) = {
+        let mut resolved: Option<(Arc<dyn FileOps>, ParsedElfMeta, String)> = None;
         for depth in 0..=MAX_SHEBANG_DEPTH {
-            let file = vfs.open("/", &cur_path, OpenFlags::O_RDONLY, FileMode::reg(0))?;
+            let (file, canon_opt) =
+                vfs.open_with_path("/", &cur_path, OpenFlags::O_RDONLY, FileMode::reg(0))?;
             let head_len = read_file_at(file.as_ref(), 0, &mut head)?;
             if let Some((interp, opt_arg)) = parse_shebang(&head[..head_len]) {
                 if depth == MAX_SHEBANG_DEPTH {
@@ -1040,7 +1050,8 @@ pub fn exec_from_vfs(
                 continue;
             }
             let meta = parse_elf_meta_from_file(file.as_ref(), &head[..head_len], arch)?;
-            resolved = Some((file, meta));
+            let exe_real = canon_opt.unwrap_or_else(|| cur_path.clone());
+            resolved = Some((file, meta, exe_real));
             break;
         }
         resolved.ok_or(Errno::ENOEXEC)?
@@ -1088,7 +1099,7 @@ pub fn exec_from_vfs(
         (main_info.entry, 0)
     };
 
-    let loaded = finish_loaded_elf(
+    let mut loaded = finish_loaded_elf(
         arch,
         &cur_path,
         &main_meta.header,
@@ -1100,6 +1111,7 @@ pub fn exec_from_vfs(
         &layout,
         &mut writer,
     )?;
+    loaded.resolved_exe = resolved_exe;
 
     if is_new {
         if let Some(sched) = KernelServices::sched() {

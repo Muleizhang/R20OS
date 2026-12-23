@@ -343,6 +343,18 @@ mod tests {
             pt.translate(va_p511).unwrap().0,
             PhysAddr::new(pa2m_pn.as_u64() + 511 * PAGE_SIZE as u64)
         );
+
+        // 5. `map_2m` rejects live 4 KiB pages with EEXIST, then reclaims empty L3 once unmapped.
+        let va2m_re = VirtAddr::new(0x0000_0000_1080_0000);
+        let pa2m_re = PhysAddr::new(0x0000_0000_4600_0000);
+        let sub_re = VirtAddr::new(va2m_re.as_u64() + 2 * PAGE_SIZE as u64);
+        pt.map_4k(sub_re, PhysAddr::new(0x0000_0000_4600_2000), PageFlags::USER_RW)
+            .unwrap();
+        assert_eq!(pt.map_2m(va2m_re, pa2m_re, PageFlags::USER_RW), Err(Errno::EEXIST));
+        assert_eq!(pt.unmap_4k(sub_re), Ok(PhysAddr::new(0x0000_0000_4600_2000)));
+        pt.map_2m(va2m_re, pa2m_re, PageFlags::USER_RW).unwrap();
+        assert_eq!(pt.translate(va2m_re).unwrap().0, pa2m_re);
+        assert_eq!(pt.unmap_2m(va2m_re), Ok(pa2m_re));
     }
 
     #[test]

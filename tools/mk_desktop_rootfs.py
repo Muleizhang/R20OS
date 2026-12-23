@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Rootless (fakeroot) Alpine v3.21 x86_64 minimal modern desktop ext4 builder for R20.
+"""Rootless Debian 13 (trixie, glibc 2.41) x86_64 minimal modern desktop ext4 builder for R20.
 
-Builds r20/build/desktop-x86_64.img (768 MiB ext4, 4 KiB blocks, e2fsck -fn verified)
-containing a zero-OpenRC, zero-dbus, zero-elogind, zero-polkit Wayland + XWayland
-desktop stack:
-  seatd + labwc + xwayland + Mesa (llvmpipe/swrast) + wbg + yambar + foot + fuzzel +
-  galculator + mousepad + xclock + xeyes + xdpyinfo + xsetroot + dillo + curl + apk.
+Builds r20/build/desktop-x86_64.img (6 GiB sparse ext4, ~1.2 GiB payload, ~4.7 GiB free,
+4 KiB blocks, e2fsck -fn verified) containing a zero-systemd, zero-polkit, zero-GNOME/XFCE
+Wayland + XWayland desktop stack with genuine Debian apt/dpkg + glibc 2.41:
+  seatd + labwc + xwayland + Mesa (llvmpipe/swrast) + swaybg + yambar + foot + fuzzel +
+  firefox-esr + galculator + xclock + xeyes + xdpyinfo + curl + apt + dpkg + r20-pkg.
 
-Caches apk-tools-static and downloaded .apk files under r20/build/cache/ so rebuilds
-are fast and reproducible. Zero external Python dependencies (stdlib only).
+Uses rootless `podman` (or `docker`) with a persistent host APT archive cache under
+`r20/build/cache/debian-apt/` so rebuilds are fast and reproducible. Zero external Python
+dependencies (stdlib only).
 """
 
 from __future__ import annotations
@@ -20,9 +21,7 @@ import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
-import urllib.request
 import zlib
 from pathlib import Path
 
@@ -32,45 +31,48 @@ DEFAULT_BUILD_DIR = R20_ROOT / "build"
 DEFAULT_CACHE_DIR = DEFAULT_BUILD_DIR / "cache"
 DEFAULT_OUTPUT = DEFAULT_BUILD_DIR / "desktop-x86_64.img"
 
-DEFAULT_MIRROR = "https://dl-cdn.alpinelinux.org/alpine"
-DEFAULT_RELEASE = "v3.21"
-DEFAULT_SIZE_MB = 1536
+DEFAULT_BASE_IMAGE = "docker.io/library/debian:trixie-slim"
+DEFAULT_MIRROR = "http://deb.debian.org/debian"
+DEFAULT_RELEASE = "trixie"
+DEFAULT_SIZE_MB = 6144
 
-# Minimal zero-OpenRC / zero-dbus / zero-elogind / zero-polkit Alpine v3.21 desktop stack.
+# Minimal zero-systemd Debian 13 (trixie, glibc 2.41) desktop + apt/deb ecosystem.
+# Dev toolchains (`build-essential`, `cmake`, etc.) and media (`mpv`, `ffmpeg`) stay
+# opt-in via `r20-pkg build-tools` / `r20-pkg media` / `apt install` to keep the base lean.
 DESKTOP_PACKAGES: tuple[str, ...] = (
-    # Base + networking + package management
-    "musl",
-    "busybox",
-    "alpine-baselayout",
-    "alpine-keys",
-    "apk-tools",
+    # Core CLI, networking, TLS, archive/poweroff helpers
     "ca-certificates",
     "curl",
+    "iproute2",
+    "procps",
+    "psmisc",
+    "busybox-static",
+    "file",
+    "less",
+    "xz-utils",
+    "zstd",
+    "xkb-data",
+    "dbus-x11",
     # Wayland + XWayland + Mesa software GL/EGL/GBM
     "seatd",
     "labwc",
     "xwayland",
-    "mesa-dri-gallium",
-    "mesa-egl",
-    "mesa-gles",
-    "mesa-gbm",
-    "mesa-gl",
-    "font-dejavu",
-    "font-noto",
+    "libgl1-mesa-dri",
+    "libegl-mesa0",
+    "libgbm1",
+    "mesa-libgallium",
+    "fonts-dejavu-core",
+    "fonts-noto-core",
     "swaybg",
     # Terminal, panel, launcher
     "foot",
     "yambar",
     "fuzzel",
-    # Real GUI apps: Firefox + GTK3 Wayland + X11 XWayland + ultra-light fallback browser
-    "firefox",
+    # Minimal GUI apps: Firefox ESR + GTK3 Wayland + X11 XWayland verification tools
+    "firefox-esr",
     "galculator",
-    "mousepad",
-    "xclock",
-    "xeyes",
-    "xdpyinfo",
-    "xsetroot",
-    "dillo",
+    "x11-apps",
+    "x11-utils",
 )
 
 LABWC_RC_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -131,7 +133,7 @@ LABWC_RC_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 LABWC_MENU_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <openbox_menu>
-  <menu id="root-menu" label="R20 Desktop">
+  <menu id="root-menu" label="R20 Desktop (Debian 13)">
     <item label="Terminal (foot)">
       <action name="Execute" command="foot" />
     </item>
@@ -139,17 +141,11 @@ LABWC_MENU_XML = """<?xml version="1.0" encoding="UTF-8"?>
       <action name="Execute" command="fuzzel" />
     </item>
     <separator />
-    <item label="Calculator (galculator)">
-      <action name="Execute" command="galculator" />
-    </item>
-    <item label="Text Editor (mousepad)">
-      <action name="Execute" command="mousepad" />
-    </item>
-    <item label="Web Browser (Firefox)">
+    <item label="Web Browser (Firefox ESR)">
       <action name="Execute" command="r20-firefox" />
     </item>
-    <item label="Lite Browser (dillo)">
-      <action name="Execute" command="dillo https://example.com" />
+    <item label="Calculator (galculator)">
+      <action name="Execute" command="galculator" />
     </item>
     <separator />
     <item label="X11 Clock (xclock)">
@@ -161,6 +157,9 @@ LABWC_MENU_XML = """<?xml version="1.0" encoding="UTF-8"?>
     <separator />
     <item label="Reconfigure">
       <action name="Reconfigure" />
+    </item>
+    <item label="Power Off (sync)">
+      <action name="Execute" command="poweroff" />
     </item>
     <item label="Exit Desktop">
       <action name="Exit" />
@@ -223,13 +222,13 @@ YAMBAR_CONFIG_YML = """bar:
     - label:
         content:
           string:
-            text: " R20 Pure-Rust OS "
+            text: " R20 OS · Debian 13 "
             foreground: 38bdf8ff
             font: DejaVu Sans:style=Bold:pixelsize=13
     - label:
         content:
           string:
-            text: "Alt+Enter: Terminal  |  Alt+B: Firefox  |  Alt+D: Launcher  |  Right-Click: Menu"
+            text: "Alt+Enter: Terminal  |  Alt+B: Firefox  |  Alt+D: Launcher  |  r20-pkg: .deb/apt"
             foreground: 94a3b8ff
 
   center:
@@ -275,7 +274,7 @@ printf 'ip|string|%s\n\n' "$IP"
 FOOT_INI = """[main]
 font=DejaVu Sans Mono:size=11
 pad=10x8
-initial-window-size-pixels=920x580
+initial-window-size-pixels=960x600
 
 [colors]
 alpha=1.0
@@ -303,7 +302,7 @@ FUZZEL_INI = """[main]
 font=DejaVu Sans:size=12
 terminal=foot
 prompt="R20 > "
-width=36
+width=38
 horizontal-pad=16
 vertical-pad=12
 inner-pad=6
@@ -339,14 +338,174 @@ FONTS_LOCAL_CONF = """<?xml version="1.0"?>
 </fontconfig>
 """
 
+APT_R20_CONF = """# R20 OS minimal APT defaults
+APT::Install-Recommends "false";
+APT::Install-Suggests "false";
+Acquire::Languages "none";
+"""
+
+R20_PKG_SCRIPT = """#!/bin/sh
+# r20-pkg — Minimal unified package & app helper for R20 OS (Debian 13 / glibc 2.41).
+# Supports Debian apt repos, local/URL .deb files, rootless AppImages, and quick toolchains.
+set -eu
+
+usage() {
+    cat <<'EOF'
+r20-pkg — R20 OS software manager (Debian 13 trixie + .deb + AppImage)
+
+Usage:
+  r20-pkg update                        Refresh apt package index
+  r20-pkg search <keyword>              Search Debian repositories
+  r20-pkg install <pkg|file.deb|url|file.AppImage> [...]
+                                        Install apt packages, local/URL .deb, or AppImage
+  r20-pkg remove <pkg|appimage-name>    Remove package or extracted AppImage
+  r20-pkg list                          List installed packages & AppImages
+  r20-pkg build-tools                   Install gcc/g++/make/cmake/ninja/git for source builds
+  r20-pkg media                         Install mpv + ffmpeg + yt-dlp for smooth video playback
+EOF
+}
+
+install_appimage() {
+    src="$1"
+    [ -f "$src" ] || { echo "r20-pkg: AppImage not found: $src" >&2; exit 1; }
+    abs="$(readlink -f "$src")"
+    base="$(basename "$abs")"
+    name="$(printf '%s' "$base" | sed 's/\\.AppImage$//I; s/[^A-Za-z0-9._-]/_/g')"
+    dest="/opt/appimages/$name"
+    work="/tmp/r20-appimg-$$"
+    rm -rf "$work" "$dest"
+    mkdir -p "$work" /opt/appimages /usr/local/bin /usr/share/applications
+    chmod +x "$abs"
+    (cd "$work" && "$abs" --appimage-extract >/dev/null)
+    mv "$work/squashfs-root" "$dest"
+    rm -rf "$work"
+    ln -sf "$dest/AppRun" "/usr/local/bin/$name"
+    cat > "/usr/share/applications/r20-appimage-${name}.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=${name}
+Exec=/usr/local/bin/${name}
+Terminal=false
+Categories=Utility;
+EOF
+    sync
+    echo "[r20-pkg] installed AppImage -> /usr/local/bin/$name ($dest)"
+}
+
+install_targets() {
+    [ "$#" -gt 0 ] || { usage >&2; exit 2; }
+    apt_args=""
+    tmp_debs=""
+    for item in "$@"; do
+        case "$item" in
+            http://*.deb|https://*.deb)
+                fname="$(basename "${item%%\\?*}")"
+                dl="/tmp/r20-pkg-$$-${fname}"
+                echo "[r20-pkg] downloading $item ..."
+                curl -fL --progress-bar "$item" -o "$dl"
+                apt_args="$apt_args $dl"
+                tmp_debs="$tmp_debs $dl"
+                ;;
+            *.deb)
+                [ -f "$item" ] || { echo "r20-pkg: .deb not found: $item" >&2; exit 1; }
+                abs="$(readlink -f "$item")"
+                apt_args="$apt_args $abs"
+                ;;
+            *.AppImage|*.appimage)
+                install_appimage "$item"
+                ;;
+            *)
+                apt_args="$apt_args $item"
+                ;;
+        esac
+    done
+    if [ -n "$apt_args" ]; then
+        if [ ! -d /var/lib/apt/lists ] || [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null | grep -v '^auxfiles$\\|^partial$\\|^lock$')" ]; then
+            apt-get update
+        fi
+        # shellcheck disable=SC2086
+        DEBIAN_FRONTEND=noninteractive apt-get install -y $apt_args
+        # shellcheck disable=SC2086
+        [ -z "$tmp_debs" ] || rm -f $tmp_debs
+        sync
+    fi
+}
+
+cmd="${1:-help}"
+[ "$#" -gt 0 ] && shift
+case "$cmd" in
+    update)
+        apt-get update
+        sync
+        ;;
+    search)
+        apt-cache search "$@"
+        ;;
+    install|add)
+        install_targets "$@"
+        ;;
+    remove|rm|uninstall)
+        [ "$#" -gt 0 ] || { usage >&2; exit 2; }
+        for item in "$@"; do
+            if [ -d "/opt/appimages/$item" ]; then
+                rm -rf "/opt/appimages/$item" "/usr/local/bin/$item" "/usr/share/applications/r20-appimage-${item}.desktop"
+                echo "[r20-pkg] removed AppImage: $item"
+            else
+                DEBIAN_FRONTEND=noninteractive apt-get remove -y "$item"
+            fi
+        done
+        sync
+        ;;
+    list)
+        dpkg-query -W -f='${Package}\\t${Version}\\n' | sort
+        if [ -d /opt/appimages ] && [ -n "$(ls -A /opt/appimages 2>/dev/null)" ]; then
+            echo "--- AppImages (/opt/appimages) ---"
+            ls -1 /opt/appimages
+        fi
+        ;;
+    build-tools)
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config git autoconf automake libtool
+        sync
+        ;;
+    media)
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            mpv ffmpeg yt-dlp
+        sync
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        echo "r20-pkg: unknown command '$cmd'" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
+"""
+
+POWEROFF_SCRIPT = """#!/bin/sh
+sync 2>/dev/null || true
+exec /bin/busybox poweroff -f
+"""
+
+REBOOT_SCRIPT = """#!/bin/sh
+sync 2>/dev/null || true
+exec /bin/busybox reboot -f
+"""
+
 DESKTOP_INIT_SCRIPT = """#!/bin/sh
-# R20 Alpine Wayland + XWayland Desktop PID 1 Init (zero OpenRC/dbus/elogind)
+# R20 Debian 13 (trixie) Wayland + XWayland Desktop PID 1 Init (zero systemd/polkit)
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
 export USER=root
 export LOGNAME=root
 export TERM=xterm-256color
+export LANG=C.UTF-8
+export LC_ALL=C.UTF-8
 export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 # Ensure pseudo filesystems and runtime directories exist
@@ -469,21 +628,22 @@ if [ -n "$PROXY_URL" ]; then
 fi
 
 echo "R20_USERSPACE_READY"
-echo "[r20-desktop] mode=$MODE root=ext4-alpine-v3.21"
+echo "[r20-desktop] mode=$MODE root=ext4-debian-trixie"
 
 if [ "$MODE" = "interactive" ] || [ "$MODE" = "shell" ]; then
     echo "R20_INTERACTIVE_SHELL"
-    exec /bin/sh
+    exec /bin/bash -i
 fi
 
-# Start seatd (zero elogind/polkit/dbus)
+# Start seatd (zero systemd/elogind/polkit)
+export SEATD_VTBOUND=0
 rm -f /run/seatd.sock
 seatd -u root -g root >/tmp/seatd.log 2>&1 &
 SEATD_PID=$!
 
 i=0
 while [ ! -S /run/seatd.sock ] && [ "$i" -lt 50 ]; do
-    usleep 100000 2>/dev/null || sleep 1
+    /bin/busybox usleep 100000 2>/dev/null || sleep 1
     i=$((i + 1))
 done
 if [ -S /run/seatd.sock ]; then
@@ -524,20 +684,20 @@ if [ "$LABWC_RC" -ne 0 ]; then
 fi
 
 kill "$SEATD_PID" 2>/dev/null || true
+sync 2>/dev/null || true
 
 if [ "$MODE" = "desktop-smoke" ]; then
-    sync 2>/dev/null || true
-    poweroff -f 2>/dev/null || poweroff 2>/dev/null || halt -f 2>/dev/null || true
+    /usr/local/sbin/poweroff
     sleep 1 2>/dev/null || true
 else
     echo "R20_INTERACTIVE_SHELL"
-    exec /bin/sh
+    exec /bin/bash -i
 fi
 """
 
 DESKTOP_SMOKE_SCRIPT = """#!/bin/sh
-# Automated end-to-end desktop + network verification launched by labwc autostart
-# when kernel cmdline specifies r20.mode=desktop-smoke.
+# Automated end-to-end Debian 13 desktop + apt/.deb + SLIRP verification launched by
+# labwc autostart when kernel cmdline specifies r20.mode=desktop-smoke.
 
 OUT="/dev/console"
 [ -w "$OUT" ] || OUT="/dev/ttyS0"
@@ -548,7 +708,7 @@ FAIL=0
 pass() { log "[DESKTOP PASS] $1"; }
 fail() { log "[DESKTOP FAIL] $1"; FAIL=$((FAIL + 1)); }
 
-log "[desktop-smoke] starting automated Alpine labwc + XWayland + SLIRP verification..."
+log "[desktop-smoke] starting automated Debian 13 (glibc) labwc + XWayland + apt/.deb verification..."
 sleep 1
 
 # 1. Verify seatd + Wayland compositor display
@@ -559,7 +719,7 @@ else
 fi
 
 # 2. Verify yambar top bar running
-if ps | grep -v grep | grep -q yambar; then
+if pgrep -x yambar >/dev/null 2>&1; then
     pass "yambar panel active"
 else
     fail "yambar panel not running (see /tmp/yambar.log)"
@@ -567,12 +727,12 @@ else
 fi
 
 # 3. Real HTTPS networking via curl (DNS 10.0.2.3 + TLS + SLIRP)
-if curl -fsSL --max-time 20 \
-    https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz \
-    -o /tmp/smoke_apkindex.tar.gz 2>/tmp/curl.err; then
-    SZ="$(wc -c < /tmp/smoke_apkindex.tar.gz | tr -d ' \\t')"
-    if [ "${SZ:-0}" -gt 100000 ]; then
-        pass "curl HTTPS download (${SZ} bytes)"
+if curl -fsSL --max-time 25 \
+    https://deb.debian.org/debian/dists/trixie/Release \
+    -o /tmp/smoke_debian_release 2>/tmp/curl.err; then
+    SZ="$(wc -c < /tmp/smoke_debian_release | tr -d ' \\t')"
+    if [ "${SZ:-0}" -gt 10000 ]; then
+        pass "curl HTTPS Debian trixie Release (${SZ} bytes)"
     else
         fail "curl HTTPS download too small (${SZ:-0} bytes)"
     fi
@@ -580,17 +740,27 @@ else
     fail "curl HTTPS failed: $(cat /tmp/curl.err 2>/dev/null)"
 fi
 
-# 4. Real Alpine apk update over HTTPS
-if apk update >/tmp/apk_update.log 2>&1; then
-    pass "apk update over HTTPS"
+# 4. Real Debian apt-get update + local .deb installation via r20-pkg
+if apt-get update >/tmp/apt_update.log 2>&1; then
+    pass "apt-get update over Debian trixie repos"
+    rm -rf /tmp/deb-test && mkdir -p /tmp/deb-test
+    if (cd /tmp/deb-test && apt-get download hello >/tmp/apt_dl.log 2>&1) && \
+       DEB_FILE="$(ls /tmp/deb-test/hello_*.deb 2>/dev/null | head -n 1)" && \
+       [ -f "$DEB_FILE" ] && \
+       r20-pkg install "$DEB_FILE" >/tmp/deb_inst.log 2>&1 && \
+       [ "$(hello 2>/dev/null)" = "Hello, world!" ]; then
+        pass "r20-pkg install local .deb ($(basename "$DEB_FILE") -> $(hello))"
+    else
+        fail "r20-pkg local .deb install failed: $(tail -n 12 /tmp/apt_dl.log /tmp/deb_inst.log 2>/dev/null | tr '\\n' ' ')"
+    fi
 else
-    fail "apk update failed: $(cat /tmp/apk_update.log 2>/dev/null)"
+    fail "apt-get update failed: $(tail -n 12 /tmp/apt_update.log 2>/dev/null | tr '\\n' ' ')"
 fi
 
 # 4b. Optional 4 MiB host SLIRP HTTP integrity check (r20.host_http=http://10.0.2.2:<port>/...)
 if [ -n "${R20_HOST_HTTP_URL:-}" ]; then
     if curl -fsSL --max-time 25 "$R20_HOST_HTTP_URL" -o /tmp/host_4m.bin 2>/tmp/host_curl.err; then
-        HSZ="$(wc -c < /tmp/host_4m.bin | tr -d ' \t')"
+        HSZ="$(wc -c < /tmp/host_4m.bin | tr -d ' \\t')"
         HSHA="$(sha256sum /tmp/host_4m.bin | awk '{print $1}')"
         pass "SLIRP host HTTP ${HSZ} bytes sha256=${HSHA}"
     else
@@ -600,11 +770,11 @@ fi
 
 # 5. Launch real Wayland terminal (foot) and verify live POSIX PTY execution
 rm -f /tmp/foot_pty.out
-foot -e /bin/sh -c 'printf "R20_FOOT_PTY_OK tty=%s\n" "$(tty)" > /tmp/foot_pty.out; echo "=== R20 Pure-Rust OS (labwc + XWayland) ==="; uname -a; ip -4 addr show eth0 2>/dev/null || ifconfig eth0 2>/dev/null || true; sleep 60' >/tmp/smoke_foot.log 2>&1 &
+foot -e /bin/sh -c 'printf "R20_FOOT_PTY_OK tty=%s\\n" "$(tty)" > /tmp/foot_pty.out; echo "=== R20 Pure-Rust OS (Debian 13 trixie · glibc) ==="; uname -a; ip -4 addr show eth0 2>/dev/null || true; sleep 60' >/tmp/smoke_foot.log 2>&1 &
 FOOT_PID=$!
 i=0
 while [ ! -s /tmp/foot_pty.out ] && [ "$i" -lt 30 ]; do
-    usleep 100000 2>/dev/null || sleep 1
+    /bin/busybox usleep 100000 2>/dev/null || sleep 1
     i=$((i + 1))
 done
 if kill -0 "$FOOT_PID" 2>/dev/null && grep -q "R20_FOOT_PTY_OK tty=/dev/pts/" /tmp/foot_pty.out 2>/dev/null; then
@@ -631,8 +801,7 @@ if [ -n "${DISPLAY:-}" ]; then
         pass "XWayland xdpyinfo OK (DISPLAY=$DISPLAY)"
     else
         fail "XWayland xdpyinfo failed (DISPLAY=$DISPLAY): $(cat /tmp/xdpyinfo.log 2>/dev/null)"
-        log "[diag labwc] $(cat /tmp/labwc.log 2>/dev/null | tr '\n' ' ')"
-        log "[diag ps] $(ps 2>/dev/null | tr '\n' '; ')"
+        log "[diag labwc] $(cat /tmp/labwc.log 2>/dev/null | tr '\\n' ' ')"
     fi
     xclock -geometry 180x180+36+56 >/tmp/smoke_xclock.log 2>&1 &
     XCLK_PID=$!
@@ -646,38 +815,24 @@ else
     fail "XWayland DISPLAY unset"
 fi
 
-# 8. Launch lightweight web browser (dillo)
-dillo -g 460x340+790+56 >/tmp/smoke_dillo.log 2>&1 &
-DILLO_PID=$!
-sleep 1
-if kill -0 "$DILLO_PID" 2>/dev/null; then
-    pass "dillo browser alive (pid=$DILLO_PID)"
-else
-    fail "dillo exited early: $(cat /tmp/smoke_dillo.log 2>/dev/null)"
-fi
-
-# Signal readiness for optional QMP screenshot + live input injection
+# Signal readiness for optional QMP screenshot + live input + Firefox injection
 log "R20_DESKTOP_WINDOWS_VISIBLE hold=${R20_DESKTOP_HOLD:-1}"
 sleep "${R20_DESKTOP_HOLD:-1}"
 
 # Optional live QMP keyboard shortcut verification (Alt+Return spawns a 2nd foot terminal)
 if [ "${R20_EXPECT_INPUT:-0}" = "1" ]; then
-    FOOT_CNT="$(ps | awk '/foot/ && !/awk/' | wc -l | tr -d ' \t')"
+    FOOT_CNT="$(pgrep -cx foot 2>/dev/null || echo 0)"
     if [ "${FOOT_CNT:-0}" -ge 2 ]; then
         pass "live QMP Alt+Return input received by labwc (foot_count=${FOOT_CNT})"
     else
         fail "live QMP Alt+Return input did not spawn 2nd foot (foot_count=${FOOT_CNT})"
     fi
-    for lf in /tmp/swaybg.log /tmp/yambar.log /tmp/smoke_xclock.log /tmp/smoke_dillo.log /tmp/labwc.log; do
-        if [ -s "$lf" ]; then
-            log "[diag $lf] $(head -n 20 "$lf" | tr '\n' ' ')"
-        fi
-    done
 fi
 
 # Persist a verification record on the ext4 root filesystem (checked after shutdown + e2fsck -fn)
 mkdir -p /var/log
-printf "R20_EXT4_PERSIST_OK fail=%s date=%s\n" "$FAIL" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" > /var/log/r20-desktop-smoke.txt 2>/dev/null || true
+printf "R20_EXT4_PERSIST_OK fail=%s date=%s\\n" "$FAIL" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" > /var/log/r20-desktop-smoke.txt 2>/dev/null || true
+sync 2>/dev/null || true
 
 if [ "$FAIL" -eq 0 ]; then
     log "R20_DESKTOP_SMOKE_OK"
@@ -688,67 +843,20 @@ else
 fi
 
 pkill -TERM foot 2>/dev/null || kill "$FOOT_PID" 2>/dev/null || true
-kill "$GALC_PID" "${XCLK_PID:-}" "$DILLO_PID" 2>/dev/null || true
-pkill -TERM labwc 2>/dev/null || killall -TERM labwc 2>/dev/null || true
+kill "$GALC_PID" "${XCLK_PID:-}" 2>/dev/null || true
+pkill -TERM firefox-esr 2>/dev/null || true
+pkill -TERM labwc 2>/dev/null || true
 """
-
-
-def make_gradient_wallpaper_bmp(width: int = 1920, height: int = 1080) -> bytes:
-    """Generate a crisp modern dark slate-to-indigo 24-bit BMP wallpaper (loaded natively by gdk-pixbuf)."""
-    row_stride = (width * 3 + 3) & ~3
-    pad = b"\x00" * (row_stride - width * 3)
-    pixels = bytearray(row_stride * height)
-    for y in range(height):
-        ty = y / max(height - 1, 1)
-        row_off = (height - 1 - y) * row_stride
-        pos = row_off
-        for x in range(width):
-            tx = x / max(width - 1, 1)
-            dx = tx - 0.72
-            dy = ty - 0.28
-            dist2 = dx * dx + dy * dy
-            glow = max(0.0, 1.0 - dist2 * 2.4)
-            r = min(255, int(15 + 18 * tx + 26 * glow))
-            g = min(255, int(25 + 26 * ty + 64 * glow))
-            b = min(255, int(48 + 44 * (1.0 - ty) + 108 * glow))
-            pixels[pos] = b
-            pixels[pos + 1] = g
-            pixels[pos + 2] = r
-            pos += 3
-        if pad:
-            pixels[pos : pos + len(pad)] = pad
-    file_size = 54 + len(pixels)
-    header = struct.pack(
-        "<2sIHHI IIIHHIIIIII",
-        b"BM",
-        file_size,
-        0,
-        0,
-        54,
-        40,
-        width,
-        height,
-        1,
-        24,
-        0,
-        len(pixels),
-        2835,
-        2835,
-        0,
-        0,
-    )
-    return header + bytes(pixels)
 
 
 def make_gradient_wallpaper_png(width: int = 1920, height: int = 1080) -> bytes:
     """Generate a crisp modern dark slate-to-indigo PNG wallpaper with pure stdlib."""
     rows = bytearray()
     for y in range(height):
-        rows.append(0)  # filter type 0 (None)
+        rows.append(0)
         ty = y / max(height - 1, 1)
         for x in range(width):
             tx = x / max(width - 1, 1)
-            # Subtle radial glow near upper-right on a deep slate-indigo backdrop
             dx = tx - 0.72
             dy = ty - 0.28
             dist2 = dx * dx + dy * dy
@@ -786,7 +894,17 @@ def find_tool(names: tuple[str, ...]) -> str:
     raise RuntimeError(f"required host tool not found: {' / '.join(names)}")
 
 
-def run_cmd(cmd: list[str], env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def run_cmd(
+    cmd: list[str],
+    env: dict[str, str] | None = None,
+    check: bool = True,
+    stream: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if stream:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, text=True, env=env)
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"command failed (rc={proc.returncode}): {' '.join(cmd)}")
+        return proc
     proc = subprocess.run(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -798,167 +916,25 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None, check: bool = Tru
     if check and proc.returncode != 0:
         raise RuntimeError(
             f"command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
-            f"stdout:\n{proc.stdout[-2000:]}\nstderr:\n{proc.stderr[-2000:]}"
+            f"stdout:\n{proc.stdout[-2500:]}\nstderr:\n{proc.stderr[-2500:]}"
         )
     return proc
 
 
-def ensure_apk_static(mirror: str, release: str, cache_dir: Path) -> Path:
-    """Download and extract apk.static into cache_dir/apk-tools/x86_64/."""
-    tools_dir = cache_dir / "apk-tools" / "x86_64"
-    apk_bin = tools_dir / "extract" / "sbin" / "apk.static"
-    if apk_bin.is_file() and os.access(apk_bin, os.X_OK):
-        return apk_bin
-
-    tools_dir.mkdir(parents=True, exist_ok=True)
-    index_url = f"{mirror.rstrip('/')}/{release}/main/x86_64/"
-    print(f"[mk_desktop_rootfs] resolving apk-tools-static from {index_url} ...")
-    html = urllib.request.urlopen(index_url, timeout=30).read().decode("utf-8", errors="replace")
-    matches = sorted(set(re.findall(r'apk-tools-static-[0-9][^"<>]*\.apk', html)))
-    if not matches:
-        raise RuntimeError(f"could not find apk-tools-static-*.apk in {index_url}")
-    pkg_name = matches[-1]
-    apk_file = tools_dir / pkg_name
-    if not apk_file.is_file():
-        url = f"{index_url}{pkg_name}"
-        print(f"[mk_desktop_rootfs] downloading {url} ...")
-        tmp = apk_file.with_suffix(".apk.tmp")
-        with urllib.request.urlopen(url, timeout=60) as resp, open(tmp, "wb") as out:
-            shutil.copyfileobj(resp, out)
-        os.replace(tmp, apk_file)
-
-    extract_dir = tools_dir / "extract"
-    extract_tmp = tools_dir / "extract.tmp"
-    shutil.rmtree(extract_tmp, ignore_errors=True)
-    extract_tmp.mkdir(parents=True, exist_ok=True)
-    # APKv2 archives are concatenated gzip tar streams; use host tar -xzf.
-    run_cmd(["tar", "-xzf", str(apk_file), "-C", str(extract_tmp)])
-    shutil.rmtree(extract_dir, ignore_errors=True)
-    os.replace(extract_tmp, extract_dir)
-
-    if not apk_bin.is_file():
-        raise RuntimeError(f"apk.static missing after extraction: {apk_bin}")
-    apk_bin.chmod(0o755)
-    return apk_bin
-
-
-def synthesize_busybox_symlinks(stage: Path) -> int:
-    """Create /bin/*, /sbin/*, /usr/bin/*, /usr/sbin/* busybox symlinks without clobbering."""
-    bb = stage / "bin" / "busybox"
-    ld = stage / "lib" / "ld-musl-x86_64.so.1"
-    applets: list[str] = []
-    if bb.is_file() and ld.is_file():
-        p = run_cmd(
-            [str(ld), "--library-path", f"{stage}/lib:{stage}/usr/lib", str(bb), "--list-full"],
-            check=False,
-        )
-        if p.returncode == 0:
-            applets = [l.strip() for l in p.stdout.splitlines() if l.strip()]
-
-    if not applets:
-        applets = [
-            f"bin/{a}"
-            for a in (
-                "sh", "ash", "cat", "chmod", "chown", "cp", "dd", "df", "dmesg", "echo",
-                "false", "grep", "gzip", "hostname", "kill", "ln", "ls", "mkdir", "mknod",
-                "mktemp", "more", "mount", "mv", "netstat", "pidof", "ping", "ps", "pwd",
-                "rm", "rmdir", "sed", "sleep", "stat", "stty", "su", "sync", "tar", "touch",
-                "true", "umount", "uname", "usleep", "vi",
-            )
-        ] + [
-            f"sbin/{a}" for a in ("halt", "ifconfig", "ip", "poweroff", "reboot", "route")
-        ] + [
-            f"usr/bin/{a}"
-            for a in (
-                "[", "[[", "awk", "basename", "clear", "cmp", "cut", "diff", "dirname",
-                "du", "env", "expr", "find", "free", "head", "hexdump", "id", "killall",
-                "less", "md5sum", "nc", "nproc", "pgrep", "pkill", "printf", "readlink",
-                "realpath", "seq", "sha256sum", "sort", "tail", "tee", "test", "top",
-                "tr", "tty", "uniq", "uptime", "wc", "wget", "which", "xargs", "yes",
-            )
-        ]
-
-    created = 0
-    for rel in applets:
-        dst = stage / rel.lstrip("/")
-        if dst.exists() or dst.is_symlink():
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        os.symlink("/bin/busybox", dst)
-        created += 1
-    return created
-
-
-def synthesize_ca_bundle(stage: Path) -> int:
-    """Concatenate installed Mozilla CA certificates into /etc/ssl/certs/ca-certificates.crt."""
-    ca_root = stage / "usr" / "share" / "ca-certificates"
-    certs_dir = stage / "etc" / "ssl" / "certs"
-    certs_dir.mkdir(parents=True, exist_ok=True)
-    bundle_path = certs_dir / "ca-certificates.crt"
-
-    crt_files = sorted(ca_root.rglob("*.crt")) if ca_root.is_dir() else []
-    chunks: list[bytes] = []
-    for f in crt_files:
-        data = f.read_bytes().strip()
-        if data:
-            chunks.append(data + b"\n")
-    bundle_path.write_bytes(b"".join(chunks))
-
-    for link_path, target in (
-        (stage / "etc" / "ssl" / "cert.pem", "certs/ca-certificates.crt"),
-        (certs_dir / "ca-bundle.crt", "ca-certificates.crt"),
-    ):
-        if link_path.exists() or link_path.is_symlink():
-            link_path.unlink()
-        os.symlink(target, link_path)
-    return len(crt_files)
-
-
-def synthesize_gtk_caches(stage: Path) -> list[str]:
-    """Generate GLib gschemas.compiled and Gdk-Pixbuf loaders.cache rootlessly on x86_64."""
-    notes: list[str] = []
-    ld = stage / "lib" / "ld-musl-x86_64.so.1"
-    if not ld.is_file():
-        return notes
-    lib_path = f"{stage}/lib:{stage}/usr/lib"
-
-    # 1. GLib schemas (required by GTK3 apps like mousepad/galculator)
-    schema_compiler = stage / "usr" / "bin" / "glib-compile-schemas"
-    schema_dir = stage / "usr" / "share" / "glib-2.0" / "schemas"
-    if schema_compiler.is_file() and schema_dir.is_dir():
-        p = run_cmd([str(ld), "--library-path", lib_path, str(schema_compiler), str(schema_dir)], check=False)
-        if p.returncode == 0:
-            notes.append("glib-compile-schemas ok")
-        else:
-            notes.append(f"glib-compile-schemas warn (rc={p.returncode})")
-
-    # 2. Gdk-Pixbuf loaders.cache (required for PNG/SVG icons in GTK3 & labwc)
-    query_loaders = stage / "usr" / "bin" / "gdk-pixbuf-query-loaders"
-    pixbuf_base = stage / "usr" / "lib" / "gdk-pixbuf-2.0" / "2.10.0"
-    loaders_dir = pixbuf_base / "loaders"
-    if query_loaders.is_file() and loaders_dir.is_dir():
-        env = dict(os.environ, GDK_PIXBUF_MODULEDIR=str(loaders_dir))
-        p = run_cmd([str(ld), "--library-path", lib_path, str(query_loaders)], env=env, check=False)
-        if p.returncode == 0 and p.stdout.strip():
-            # Strip staging prefix so paths inside the guest point to /usr/lib/...
-            cleaned = p.stdout.replace(str(stage), "")
-            (pixbuf_base / "loaders.cache").write_text(cleaned, encoding="utf-8")
-            notes.append("gdk-pixbuf loaders.cache ok")
-        else:
-            notes.append(f"gdk-pixbuf-query-loaders warn (rc={p.returncode})")
-
-    return notes
-
-
 def write_text(path: Path, content: str, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() or path.is_symlink():
+        try:
+            os.chmod(path, 0o644)
+        except OSError:
+            pass
+        path.unlink()
     path.write_text(content, encoding="utf-8")
     os.chmod(path, mode)
 
 
 def install_r20_desktop_overlay(stage: Path, mirror: str, release: str) -> None:
-    """Write minimal, modern dark R20 desktop configs, wallpaper, and init scripts."""
-    # Core directories
+    """Write minimal dark R20 desktop configs, wallpaper, init, poweroff, and r20-pkg."""
     for rel, mode in (
         ("dev", 0o755),
         ("dev/pts", 0o755),
@@ -969,58 +945,68 @@ def install_r20_desktop_overlay(stage: Path, mirror: str, release: str) -> None:
         ("tmp", 0o1777),
         ("mnt", 0o755),
         ("root", 0o700),
+        ("opt/appimages", 0o755),
         ("usr/local/bin", 0o755),
+        ("usr/local/sbin", 0o755),
     ):
         d = stage / rel
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, mode)
 
-    # System config files
+    # Remove container-runtime marker files if exported from podman/docker
+    for marker in (".dockerenv", "run/.containerenv"):
+        p = stage / marker
+        if p.exists() or p.is_symlink():
+            p.unlink()
+
+    # Core networking & APT sources
     write_text(stage / "etc" / "resolv.conf", "nameserver 10.0.2.3\n")
     write_text(stage / "etc" / "hosts", "127.0.0.1 localhost r20\n::1 localhost\n")
     write_text(stage / "etc" / "hostname", "r20\n")
-    repo_base = f"{mirror.rstrip('/')}/{release}"
+    write_text(stage / "etc" / "apt" / "apt.conf.d" / "99r20.conf", APT_R20_CONF)
+
+    # Clean DEB822 debian.sources pointing to configured mirror
+    sources_dir = stage / "etc" / "apt" / "sources.list.d"
+    sources_dir.mkdir(parents=True, exist_ok=True)
+    legacy_sources = stage / "etc" / "apt" / "sources.list"
+    if legacy_sources.exists():
+        legacy_sources.unlink()
+    m_base = mirror.rstrip("/")
     write_text(
-        stage / "etc" / "apk" / "repositories",
-        f"{repo_base}/main\n{repo_base}/community\n",
+        sources_dir / "debian.sources",
+        f"Types: deb\n"
+        f"URIs: {m_base}\n"
+        f"Suites: {release} {release}-updates\n"
+        f"Components: main contrib non-free non-free-firmware\n"
+        f"Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg\n\n"
+        f"Types: deb\n"
+        f"URIs: http://deb.debian.org/debian-security\n"
+        f"Suites: {release}-security\n"
+        f"Components: main contrib non-free non-free-firmware\n"
+        f"Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
     )
+
     write_text(
-        stage / "etc" / "profile",
+        stage / "etc" / "profile.d" / "r20.sh",
         "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
         "export HOME=/root\n"
+        "export LANG=C.UTF-8\n"
         "export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n",
     )
 
-    # Ensure root + seat/video/input/render groups exist cleanly
-    passwd = stage / "etc" / "passwd"
-    if not passwd.is_file():
-        write_text(
-            passwd,
-            "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/sbin/nologin\n",
-        )
+    # Ensure seat/video/input/render groups exist cleanly
     group = stage / "etc" / "group"
     existing_groups = group.read_text(encoding="utf-8", errors="replace") if group.is_file() else ""
     extra_groups = []
-    for name, gid in (
-        ("root", 0),
-        ("tty", 5),
-        ("wheel", 10),
-        ("video", 27),
-        ("input", 101),
-        ("seat", 102),
-        ("render", 103),
-    ):
+    for name, gid in (("seat", 102), ("render", 103)):
         if not re.search(rf"^{name}:", existing_groups, re.MULTILINE):
             extra_groups.append(f"{name}:x:{gid}:root\n")
     if extra_groups:
         write_text(group, existing_groups + "".join(extra_groups))
 
-    # Wallpaper BMP + PNG (1080p)
+    # Wallpaper PNG (1080p)
     bg_dir = stage / "usr" / "share" / "backgrounds"
     bg_dir.mkdir(parents=True, exist_ok=True)
-    bg_bmp = bg_dir / "r20-wallpaper.bmp"
-    bg_bmp.write_bytes(make_gradient_wallpaper_bmp(1920, 1080))
-    os.chmod(bg_bmp, 0o644)
     bg_path = bg_dir / "r20-wallpaper.png"
     bg_path.write_bytes(make_gradient_wallpaper_png(1920, 1080))
     os.chmod(bg_path, 0o644)
@@ -1041,10 +1027,18 @@ def install_r20_desktop_overlay(stage: Path, mirror: str, release: str) -> None:
     write_text(stage / "root" / ".config" / "fuzzel" / "fuzzel.ini", FUZZEL_INI)
     write_text(stage / "etc" / "fonts" / "local.conf", FONTS_LOCAL_CONF)
 
-    # PID 1 init + panel helper + Firefox Wayland launcher/prefs + automated smoke script
-    write_text(stage / "sbin" / "r20-desktop-init", DESKTOP_INIT_SCRIPT, mode=0o755)
+    # PID 1 init, poweroff/reboot, panel helper, r20-pkg, Firefox wrapper & smoke script
+    write_text(stage / "usr" / "sbin" / "r20-desktop-init", DESKTOP_INIT_SCRIPT, mode=0o755)
+    write_text(stage / "usr" / "local" / "sbin" / "poweroff", POWEROFF_SCRIPT, mode=0o755)
+    write_text(stage / "usr" / "local" / "sbin" / "reboot", REBOOT_SCRIPT, mode=0o755)
+    write_text(stage / "usr" / "local" / "bin" / "r20-pkg", R20_PKG_SCRIPT, mode=0o755)
     write_text(stage / "usr" / "local" / "bin" / "r20-bar-net", BAR_NET_SCRIPT, mode=0o755)
     write_text(stage / "usr" / "local" / "bin" / "r20-desktop-smoke", DESKTOP_SMOKE_SCRIPT, mode=0o755)
+
+    # Firefox ESR launcher + tuned R20 software WebRender preferences
+    ff_bin = "/usr/bin/firefox-esr"
+    if not (stage / "usr" / "bin" / "firefox-esr").exists() and (stage / "usr" / "bin" / "firefox").exists():
+        ff_bin = "/usr/bin/firefox"
     write_text(
         stage / "usr" / "local" / "bin" / "r20-firefox",
         "#!/bin/sh\n"
@@ -1060,11 +1054,11 @@ def install_r20_desktop_overlay(stage: Path, mirror: str, release: str) -> None:
         "export MOZ_DISABLE_UTILITY_SANDBOX=1\n"
         "export MOZ_DBUS_REMOTE=0\n"
         "export NO_AT_BRIDGE=1\n"
-        "exec /usr/bin/firefox \"$@\"\n",
+        f"exec {ff_bin} \"$@\"\n",
         mode=0o755,
     )
-    write_text(
-        stage / "usr" / "lib" / "firefox" / "defaults" / "pref" / "r20-prefs.js",
+
+    ff_prefs = (
         'pref("gfx.webrender.software", true);\n'
         'pref("gfx.webrender.software.opengl", false);\n'
         'pref("gfx.webrender.max-partial-present-rects", 1);\n'
@@ -1108,112 +1102,167 @@ def install_r20_desktop_overlay(stage: Path, mirror: str, release: str) -> None:
         'pref("network.prefetch-next", false);\n'
         'pref("browser.cache.disk.enable", false);\n'
         'pref("browser.cache.memory.enable", true);\n'
-        'pref("browser.cache.memory.capacity", 131072);\n'
+        'pref("browser.cache.memory.capacity", 262144);\n'
         'pref("browser.sessionstore.interval", 60000);\n'
         'pref("apz.overscroll.enabled", false);\n'
         'pref("general.smoothScroll.msdPhysics.enabled", false);\n'
         'pref("general.smoothScroll.durationToIntervalRatio", 150);\n'
         'pref("dom.ipc.processCount", 2);\n'
-        'pref("widget.wayland.opaque-region.enabled", true);\n',
+        'pref("widget.wayland.opaque-region.enabled", true);\n'
     )
+    for pref_dir in (
+        stage / "etc" / "firefox-esr",
+        stage / "usr" / "lib" / "firefox-esr" / "defaults" / "pref",
+    ):
+        if pref_dir.parent.is_dir():
+            write_text(pref_dir / "r20-prefs.js", ff_prefs)
+
     # Static 32-hex machine-id silences harmless DBus/a11y warnings in GTK/Firefox.
     write_text(stage / "etc" / "machine-id", "5232306f736465736b746f7030303031\n", mode=0o444)
     write_text(stage / "var" / "lib" / "dbus" / "machine-id", "5232306f736465736b746f7030303031\n", mode=0o444)
-    ff_desktop = stage / "usr" / "share" / "applications" / "firefox.desktop"
-    if ff_desktop.is_file():
-        txt = ff_desktop.read_text(encoding="utf-8", errors="replace")
-        txt = re.sub(r"^Exec=/usr/bin/firefox\b", "Exec=/usr/local/bin/r20-firefox", txt, flags=re.MULTILINE)
-        txt = re.sub(r"^Exec=firefox\b", "Exec=/usr/local/bin/r20-firefox", txt, flags=re.MULTILINE)
-        write_text(ff_desktop, txt)
 
-    for link in (stage / "sbin" / "init", stage / "init"):
+    for desktop_name in ("firefox-esr.desktop", "firefox.desktop"):
+        ff_desktop = stage / "usr" / "share" / "applications" / desktop_name
+        if ff_desktop.is_file():
+            txt = ff_desktop.read_text(encoding="utf-8", errors="replace")
+            txt = re.sub(r"^Exec=(?:/usr/bin/)?firefox(?:-esr)?\b", "Exec=/usr/local/bin/r20-firefox", txt, flags=re.MULTILINE)
+            write_text(ff_desktop, txt)
+
+    # Note: Debian trixie is usr-merged (`/sbin -> usr/sbin`), so write init to `/usr/sbin/r20-desktop-init`
+    # and symlink `/init`, `/usr/sbin/init`, `/usr/sbin/poweroff`, `/usr/sbin/reboot` cleanly.
+    for link, target in (
+        (stage / "usr" / "sbin" / "init", "/sbin/r20-desktop-init"),
+        (stage / "init", "/sbin/r20-desktop-init"),
+        (stage / "usr" / "sbin" / "poweroff", "/usr/local/sbin/poweroff"),
+        (stage / "usr" / "sbin" / "reboot", "/usr/local/sbin/reboot"),
+    ):
         if link.exists() or link.is_symlink():
             link.unlink()
-        os.symlink("/sbin/r20-desktop-init", link)
+        os.symlink(target, link)
 
 
 def build_desktop_rootfs(args: argparse.Namespace) -> Path:
+    runtime = find_tool(("podman", "docker"))
     fakeroot = find_tool(("fakeroot",))
     mkfs_ext4 = find_tool(("mkfs.ext4", "mke2fs"))
     e2fsck = find_tool(("e2fsck", "fsck.ext4"))
 
-    apk_static = ensure_apk_static(args.mirror, args.release, args.cache_dir)
-    pkg_cache = args.cache_dir / "apk" / "x86_64"
-    pkg_cache.mkdir(parents=True, exist_ok=True)
+    apt_cache = args.cache_dir / "debian-apt" / args.release
+    apt_cache.mkdir(parents=True, exist_ok=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
 
-    repo_base = f"{args.mirror.rstrip('/')}/{args.release}"
     packages = list(DESKTOP_PACKAGES)
     if args.extra_pkg:
         packages.extend(args.extra_pkg)
 
-    with tempfile.TemporaryDirectory(prefix="r20-desktop-stage-") as td_str:
+    container_name = f"r20-debian-build-{os.getpid()}"
+    pkg_str = " ".join(packages)
+    mirror_clean = args.mirror.rstrip("/")
+
+    install_sh = f"""
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+cat > /etc/apt/apt.conf.d/00keep-cache <<'EOF'
+Binary::apt::APT::Keep-Downloaded-Packages "true";
+APT::Keep-Downloaded-Packages "true";
+EOF
+rm -f /etc/apt/apt.conf.d/docker-clean
+if [ "{mirror_clean}" != "http://deb.debian.org/debian" ]; then
+    sed -i "s|http://deb.debian.org/debian|{mirror_clean}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true
+fi
+apt-get update -qq
+apt-get install -y --no-install-recommends {pkg_str}
+# Refresh caches cleanly inside container so guest starts instantaneously
+fc-cache -f 2>/dev/null || true
+update-ca-certificates 2>/dev/null || true
+rm -f /etc/apt/apt.conf.d/00keep-cache
+rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+"""
+
+    with tempfile.TemporaryDirectory(prefix="r20-debian-stage-") as td_str:
         td = Path(td_str)
         stage = td / "rootfs"
         stage.mkdir(parents=True, exist_ok=True)
+        export_tar = td / "rootfs.tar"
         fk_state = td / "fakeroot.state"
 
         print(
-            f"[mk_desktop_rootfs] installing {len(packages)} root packages from "
-            f"{repo_base} (cache={pkg_cache}) ..."
+            f"[mk_desktop_rootfs] assembling Debian 13 ({args.release}, glibc 2.41) "
+            f"with {len(packages)} root packages via {Path(runtime).name} (cache={apt_cache}) ..."
         )
-        # Prefer rootless user namespace (`unshare -r`) for static apk.static so
-        # archive extraction never hits EPERM on chown; fall back to direct exec.
-        apk_prefix: list[str] = []
-        unshare_bin = shutil.which("unshare")
-        if unshare_bin:
-            probe = run_cmd([unshare_bin, "-r", "true"], check=False)
-            if probe.returncode == 0:
-                apk_prefix = [unshare_bin, "-r"]
+        run_cmd([runtime, "rm", "-f", container_name], check=False)
+        try:
+            run_cmd(
+                [
+                    runtime,
+                    "run",
+                    "--name",
+                    container_name,
+                    "-v",
+                    f"{apt_cache}:/var/cache/apt/archives:Z",
+                    args.base_image,
+                    "sh",
+                    "-c",
+                    install_sh,
+                ],
+                stream=True,
+            )
+            print("[mk_desktop_rootfs] exporting rootfs tar ...")
+            run_cmd([runtime, "export", "-o", str(export_tar), container_name])
+        finally:
+            run_cmd([runtime, "rm", "-f", container_name], check=False)
 
-        apk_cmd = [
-            *apk_prefix,
-            str(apk_static),
-            "--arch",
-            "x86_64",
-            "-U",
-            "--allow-untrusted",
-            "--no-scripts",
-            "--root",
-            str(stage),
-            "--cache-dir",
-            str(pkg_cache),
-            "-X",
-            f"{repo_base}/main",
-            "-X",
-            f"{repo_base}/community",
-            "--initdb",
-            "add",
-            *packages,
-        ]
-        res = run_cmd(apk_cmd)
-        # Print last 2 summary lines from apk
-        for line in res.stdout.strip().splitlines()[-2:]:
-            print(f"  [apk] {line}")
-
-        # Post---no-scripts synthesis
-        n_bb = synthesize_busybox_symlinks(stage)
-        n_ca = synthesize_ca_bundle(stage)
-        gtk_notes = synthesize_gtk_caches(stage)
-        install_r20_desktop_overlay(stage, args.mirror, args.release)
-
-        # Normalize ownership under fakeroot so mkfs.ext4 writes clean root:root inodes
+        # Extract under fakeroot so uid/gid (including `_apt` user dirs & setuid bits) are preserved cleanly!
+        print("[mk_desktop_rootfs] extracting rootfs under fakeroot ...")
         run_cmd(
             [
                 fakeroot,
                 "-s",
                 str(fk_state),
                 "--",
+                "tar",
+                "-xf",
+                str(export_tar),
+                "-C",
+                str(stage),
+                "--no-same-owner",
+                "--exclude=./var/cache/apt/archives/*.deb",
+            ]
+        )
+        export_tar.unlink(missing_ok=True)
+
+        install_r20_desktop_overlay(stage, args.mirror, args.release)
+
+        # Normalize ownership under fakeroot, preserving `_apt` ownership on `/var/lib/apt/lists/partial`
+        # and `/var/cache/apt/archives/partial` so apt's sandbox user works out of the box.
+        apt_uid = "100"
+        passwd_path = stage / "etc" / "passwd"
+        if passwd_path.is_file():
+            m = re.search(r"^_apt:[^:]*:(\d+):", passwd_path.read_text(errors="replace"), re.MULTILINE)
+            if m:
+                apt_uid = m.group(1)
+
+        run_cmd(
+            [
+                fakeroot,
+                "-i",
+                str(fk_state),
+                "-s",
+                str(fk_state),
+                "--",
                 "sh",
                 "-c",
-                f'chown -R 0:0 "{stage}" && chmod 1777 "{stage}/tmp" "{stage}/dev/shm"',
+                f'chown -R 0:0 "{stage}" && '
+                f'mkdir -p "{stage}/var/lib/apt/lists/partial" "{stage}/var/cache/apt/archives/partial" && '
+                f'chown {apt_uid}:0 "{stage}/var/lib/apt/lists/partial" "{stage}/var/cache/apt/archives/partial" && '
+                f'chmod 1777 "{stage}/tmp" "{stage}/dev/shm"',
             ]
         )
 
-        # Verify staging size fits comfortably inside requested ext4 image
         du = run_cmd(["du", "-sm", str(stage)])
         used_mb = int(du.stdout.split()[0])
-        if used_mb + 64 > args.size_mb:
+        if used_mb + 256 > args.size_mb:
             raise RuntimeError(
                 f"staged rootfs ({used_mb} MiB) exceeds safe budget for {args.size_mb} MiB image"
             )
@@ -1223,9 +1272,8 @@ def build_desktop_rootfs(args: argparse.Namespace) -> Path:
             f.truncate(args.size_mb * 1024 * 1024)
 
         print(
-            f"[mk_desktop_rootfs] creating {args.size_mb} MiB ext4 image "
-            f"(payload={used_mb} MiB, busybox_links={n_bb}, ca_certs={n_ca}, "
-            f"{', '.join(gtk_notes) or 'no-gtk-cache'}) ..."
+            f"[mk_desktop_rootfs] creating {args.size_mb} MiB sparse ext4 image "
+            f"(payload={used_mb} MiB, free≈{args.size_mb - used_mb} MiB) ..."
         )
         run_cmd(
             [
@@ -1254,28 +1302,28 @@ def build_desktop_rootfs(args: argparse.Namespace) -> Path:
             ]
         )
 
-        # Verify filesystem integrity cleanly with e2fsck -fn
         fsck = run_cmd([e2fsck, "-fn", str(tmp_img)])
         fsck_summary = fsck.stdout.strip().splitlines()[-1] if fsck.stdout.strip() else "ok"
         os.replace(tmp_img, args.out)
 
     print(
         f"[mk_desktop_rootfs] DONE -> {args.out} "
-        f"({args.out.stat().st_size:,} bytes, e2fsck -fn: {fsck_summary})"
+        f"({args.size_mb} MiB sparse, payload={used_mb} MiB, e2fsck -fn: {fsck_summary})"
     )
     return args.out
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Build rootless Alpine v3.21 x86_64 Wayland+XWayland desktop ext4 image for R20."
+        description="Build rootless Debian 13 (trixie, glibc 2.41) x86_64 Wayland+XWayland desktop ext4 image for R20."
     )
     ap.add_argument("--out", type=Path, default=DEFAULT_OUTPUT, help=f"Output ext4 path (default: {DEFAULT_OUTPUT}).")
-    ap.add_argument("--size-mb", type=int, default=DEFAULT_SIZE_MB, help=f"Ext4 size in MiB (default: {DEFAULT_SIZE_MB}).")
-    ap.add_argument("--mirror", default=DEFAULT_MIRROR, help=f"Alpine mirror base URL (default: {DEFAULT_MIRROR}).")
-    ap.add_argument("--release", default=DEFAULT_RELEASE, help=f"Alpine release (default: {DEFAULT_RELEASE}).")
-    ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help=f"APK cache directory (default: {DEFAULT_CACHE_DIR}).")
-    ap.add_argument("--extra-pkg", action="append", default=[], help="Extra Alpine package(s) to include.")
+    ap.add_argument("--size-mb", type=int, default=DEFAULT_SIZE_MB, help=f"Ext4 sparse size in MiB (default: {DEFAULT_SIZE_MB}).")
+    ap.add_argument("--base-image", default=DEFAULT_BASE_IMAGE, help=f"Base OCI image (default: {DEFAULT_BASE_IMAGE}).")
+    ap.add_argument("--mirror", default=DEFAULT_MIRROR, help=f"Debian mirror URL (default: {DEFAULT_MIRROR}).")
+    ap.add_argument("--release", default=DEFAULT_RELEASE, help=f"Debian suite (default: {DEFAULT_RELEASE}).")
+    ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help=f"Host APT cache dir (default: {DEFAULT_CACHE_DIR}).")
+    ap.add_argument("--extra-pkg", action="append", default=[], help="Extra Debian package(s) to pre-install.")
     return ap.parse_args(argv)
 
 

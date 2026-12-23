@@ -180,6 +180,11 @@ impl TrapFrame for X86TrapFrame {
     }
 
     #[inline]
+    fn reset_for_exec(&mut self, entry: usize, sp: usize, tls: usize) {
+        *self = Self::new_user(entry as u64, sp as u64, tls as u64);
+    }
+
+    #[inline]
     fn is_user(&self) -> bool {
         (self.cs & 3) == 3
     }

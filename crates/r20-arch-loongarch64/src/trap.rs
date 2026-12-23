@@ -159,6 +159,13 @@ impl TrapFrame for LoongArchTrapFrame {
     }
 
     #[inline]
+    fn reset_for_exec(&mut self, entry: usize, sp: usize, tls: usize) {
+        let pgdl = self.pgdl;
+        *self = Self::new_user(entry as u64, sp as u64, pgdl);
+        self.set_tls(tls);
+    }
+
+    #[inline]
     fn as_any_mut(&mut self) -> Option<&mut dyn core::any::Any> {
         Some(self)
     }

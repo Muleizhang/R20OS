@@ -2,7 +2,7 @@
 """Pure-Python SVR4 newc cpio initramfs generator for R20.
 
 Generates deterministic SVR4 newc (070701) cpio initramfs archives at:
-  r20/build/initramfs-<arch>.cpio
+  build/initramfs-<arch>.cpio
 for x86_64, aarch64, riscv64, and loongarch64.
 
 Zero external dependencies (Python standard library only).
@@ -19,14 +19,13 @@ from typing import Iterable
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 R20_ROOT = SCRIPT_DIR.parent
-A20_ROOT = R20_ROOT.parent
 DEFAULT_BUILD_DIR = R20_ROOT / "build"
-DEFAULT_BUSYBOX_ROOT = A20_ROOT / "user" / "build"
+DEFAULT_BUSYBOX_ROOT = DEFAULT_BUILD_DIR / "busybox"
 
 ARCHES = ("x86_64", "aarch64", "riscv64", "loongarch64")
 
 # Required busybox applets + useful POSIX/network/diagnostic utilities verified
-# present in A20OS prebuilt static musl busybox binaries.
+# present in prebuilt static musl busybox binaries.
 BIN_SYMLINKS = (
     # Core required by spec
     "sh",
@@ -681,8 +680,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--busybox-root",
         type=Path,
-        default=DEFAULT_BUSYBOX_ROOT,
-        help=f"Directory containing <arch>/busybox (default: {DEFAULT_BUSYBOX_ROOT}).",
+        default=None,
+        help=(
+            "Directory containing <arch>/busybox "
+            f"(default: $R20_BUSYBOX_ROOT, {DEFAULT_BUSYBOX_ROOT}, or sibling A20OS/user/build)."
+        ),
     )
     ap.add_argument(
         "--out",
@@ -729,6 +731,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def resolve_busybox_path(arch: str, explicit_root: Path | None, build_dir: Path) -> Path:
+    if explicit_root is not None:
+        return explicit_root / arch / "busybox"
+    env_root = os.environ.get("R20_BUSYBOX_ROOT")
+    if env_root:
+        return Path(env_root) / arch / "busybox"
+    candidates = (
+        build_dir / "busybox" / arch / "busybox",
+        DEFAULT_BUSYBOX_ROOT / arch / "busybox",
+        R20_ROOT.parent / "A20OS" / "user" / "build" / arch / "busybox",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return candidates[0]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.verify_only is not None:
@@ -751,7 +770,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for arch in arches:
         out_path = args.out or (args.build_dir / f"initramfs-{arch}.cpio")
-        busybox_path = args.busybox_root / arch / "busybox"
+        busybox_path = resolve_busybox_path(arch, args.busybox_root, args.build_dir)
         probe_path = args.probe or (args.build_dir / f"r20-probe-{arch}")
         ld_path = args.ld or (args.build_dir / f"r20-ld-{arch}")
         dyn_path = args.dyn or (args.build_dir / f"r20-dyn-{arch}")
